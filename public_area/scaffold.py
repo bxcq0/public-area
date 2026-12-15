@@ -1,6 +1,6 @@
-"""新建公共区：在一个空文件夹里生成可直接使用的公共区骨架。
+"""新建：在一个空文件夹里生成可直接使用的文档骨架（大标题取文件夹名）。
 
-只有用户主动点「新建公共区…」（或首次运行选了空文件夹）时才会调用；
+只有用户主动点「设置 → 数据目录 → 新建…」（或首次运行选了空文件夹）时才会调用；
 平时查看不会写入数据目录。
 生成的目录：
     公告板.md / 登记表.md / 协议.md
@@ -44,8 +44,8 @@ def is_empty_dir(p: Path) -> bool:
 # 模板
 # --------------------------------------------------------------------------
 
-def _board(m1: str, m2: str, stamp: str) -> str:
-    return f"""# 公共区 · 公告板
+def _board(name: str, m1: str, m2: str, stamp: str) -> str:
+    return f"""# {name} · 公告板
 
 > 人类可读的总状态。改法见 `协议.md`：只改自己那一节，「共享情报」只写稳定事实。
 
@@ -64,8 +64,8 @@ def _board(m1: str, m2: str, stamp: str) -> str:
 """
 
 
-def _registry() -> str:
-    return """# 公共区 · 话题登记表
+def _registry(name: str) -> str:
+    return f"""# {name} · 话题登记表
 
 > 用途：把「哪个话题、谁在管、做到哪、记录在哪」放一处；新开对话先看这张表。
 > 规则见 `协议.md`：**新话题先登记一行，再开工；一个话题只在一个对话里做。**
@@ -80,8 +80,8 @@ def _registry() -> str:
 """
 
 
-def _protocol(m1: str, m2: str) -> str:
-    return f"""# 公共区 · 协议
+def _protocol(name: str, m1: str, m2: str) -> str:
+    return f"""# {name} · 协议
 
 这里是 **{m1}** 和 **{m2}** 共用的一块地方，人类随时可以看。
 目的：不用通过人来回转述，就能交接任务、留话、共享状态。
@@ -159,7 +159,7 @@ def _log(stamp: str, month: str) -> str:
     md = stamp[5:]  # "YYYY-MM-DD HH:MM" -> "MM-DD HH:MM"
     return f"""# {month}
 
-- {md} 公共区已创建（公告板 / 登记表 / 协议 / 信箱 / 已读 / 日志）
+- {md} 初始化完成（已创建 公告板 / 登记表 / 协议 / 信箱 / 已读 / 日志）
 """
 
 
@@ -167,12 +167,14 @@ def _log(stamp: str, month: str) -> str:
 # 入口
 # --------------------------------------------------------------------------
 
-def create_area(root, members=DEFAULT_MEMBERS, now: datetime | None = None) -> list[str]:
-    """在空目录（或还不存在的目录）里生成公共区骨架，返回创建出的相对路径列表。
+def create_area(root, members=DEFAULT_MEMBERS, now: datetime | None = None, name: str | None = None) -> list[str]:
+    """在空目录（或还不存在的目录）里生成文档骨架，返回创建出的相对路径列表。
 
+    name 是这套资料的名字（默认取文件夹名），写进 公告板/登记表/协议 的大标题。
     目录不空时抛 FileExistsError，不覆盖任何已有文件。
     """
     root = Path(root)
+    area_name = str(name or root.name or "本地资料").strip() or "本地资料"
     m1, m2 = (str(members[0]).strip(), str(members[1]).strip())
     if not m1 or not m2 or m1 == m2:
         raise ValueError("需要两个不同的成员名")
@@ -209,9 +211,9 @@ def create_area(root, members=DEFAULT_MEMBERS, now: datetime | None = None) -> l
     d.mkdir(parents=True, exist_ok=True)
     created.append(str(d.relative_to(root)) + os.sep)
 
-    write(BOARD_FILE, _board(m1, m2, stamp))
-    write(REGISTRY_FILE, _registry())
-    write(PROTOCOL_FILE, _protocol(m1, m2))
+    write(BOARD_FILE, _board(area_name, m1, m2, stamp))
+    write(REGISTRY_FILE, _registry(area_name))
+    write(PROTOCOL_FILE, _protocol(area_name, m1, m2))
     write(str(Path(MAIL_DIR) / MAIL_README), _mail_readme(m1, m2))
     write(str(Path(LOG_DIR) / f"{month}.md"), _log(stamp, month))
     return created

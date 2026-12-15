@@ -1,4 +1,4 @@
-"""读取公共区目录（公告板 / 登记表 / 信箱 / 日志）为结构化数据。
+"""读取数据目录（公告板 / 登记表 / 信箱 / 日志）为结构化数据。
 
 只读：本模块不会向数据目录写任何东西。
 """
@@ -109,10 +109,10 @@ def looks_like_public_area(src: Path) -> bool:
     return (src / BOARD_FILE).is_file() or (src / REGISTRY_FILE).is_file()
 
 
-def signature(src: Path | None) -> tuple:
+def signature(src: Path | None, docs=()) -> tuple:
     """数据目录的「指纹」：相关 markdown 的路径 + 修改时间 + 大小。
 
-    监听线程每轮比较指纹，变了就重读。
+    监听线程每轮比较指纹，变了就重读。docs 是左侧自定义文档栏目的文件名（数据目录根下）。
     """
     if not src or not src.is_dir():
         return ()
@@ -126,6 +126,10 @@ def signature(src: Path | None) -> tuple:
             pass
 
     for name in (BOARD_FILE, REGISTRY_FILE):
+        p = src / name
+        if p.is_file():
+            add(p)
+    for name in docs or ():
         p = src / name
         if p.is_file():
             add(p)
@@ -357,6 +361,14 @@ def parse_logs(log_dir: Path, speakers=()) -> list[LogMonth]:
 # --------------------------------------------------------------------------
 # 总入口
 # --------------------------------------------------------------------------
+
+def load_doc(src: Path, name: str) -> tuple[bool, str]:
+    """读数据目录根下的自定义文档：返回 (文件是否存在, 文本)。"""
+    p = Path(src) / name
+    if not p.is_file():
+        return False, ""
+    return True, read_text(p)
+
 
 def load(src: Path) -> PublicData:
     src = Path(src)

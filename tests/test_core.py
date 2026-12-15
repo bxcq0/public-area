@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """无界面自测：Markdown 解析、数据解析、指纹变化、配置读写（用临时目录，不碰真实数据）。"""
+import os
 import sys
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from public_area import config, data, markdown, scaffold, theme  # noqa: E402
+from public_area import config, data, layout, markdown, scaffold, theme  # noqa: E402
 
 
 class MarkdownTests(unittest.TestCase):
@@ -147,13 +148,23 @@ class ScaffoldTests(unittest.TestCase):
         self.assertTrue(data.looks_like_public_area(self.area))
 
         d = data.load(self.area)
+        self.assertEqual(d.board_title, "新公共区 · 公告板")
+        self.assertIn("新公共区 · 话题登记表", (self.area / "登记表.md").read_text(encoding="utf-8"))
         self.assertEqual([s.title for s in d.sections], ["成员A", "成员B", "共享情报"])
         self.assertEqual(d.sections[0].updated, "2026-12-15 15:30")
         self.assertEqual(d.topics, [])
         self.assertEqual(d.registry_columns, ["话题", "谁在管", "状态", "下一步", "记录在哪"])
         self.assertEqual(d.pending, [])
         self.assertEqual(d.log_count, 1)
-        self.assertIn("公共区已创建", d.logs[0].entries[0].text)
+        self.assertIn("初始化完成", d.logs[0].entries[0].text)
+
+    def test_name_written_into_titles(self):
+        area = self.root / "小王的资料"
+        scaffold.create_area(area, now=datetime(2026, 12, 15, 15, 30))
+        self.assertTrue((area / "公告板.md").read_text(encoding="utf-8").startswith("# 小王的资料 · 公告板"))
+        self.assertTrue((area / "协议.md").read_text(encoding="utf-8").startswith("# 小王的资料 · 协议"))
+        scaffold.create_area(self.root / "x", now=datetime(2026, 12, 15, 15, 30), name="自定义名")
+        self.assertIn("# 自定义名 · 公告板", (self.root / "x" / "公告板.md").read_text(encoding="utf-8"))
 
     def test_refuse_non_empty_and_keep_files(self):
         self.area.mkdir()
@@ -199,6 +210,84 @@ class ScaffoldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scaffold.create_area(self.area, members=("a/b", "c"))
         self.assertFalse(self.area.exists())
+
+
+class LayoutTests(unittest.TestCase):
+    def test_default_views(self):
+        vs = layout.default_views()
+        self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs"])
+        self.assertEqual([v["title"] for v in vs], ["公告板", "登记表", "信箱", "日志"])
+        self.assertEqual([layout.view_key(v) for v in vs], ["board", "registry", "mail", "logs"])
+
+    def test_normalize_keeps_order_rename_doc_and_fills_missing(self):
+        raw = [
+            {"kind": "doc", "title": "协议", "file": "协议.md"},
+            {"kind": "mail", "title": "收件箱"},
+            {"kind": "doc", "title": "重复", "file": "协议.md"},
+            {"kind": "doc", "title": "越界", "file": "../x.md"},
+            {"kind": "doc", "title": "非md", "file": "a.txt"},
+            {"kind": "board", "title": "  "},
+            {"kind": "nope"},
+            "bad",
+        ]
+        vs = layout.normalize_views(raw)
+        self.assertEqual([(v["kind"], v["title"]) for v in vs[:3]], [("doc", "协议"), ("mail", "收件箱"), ("board", "公告板")])
+        self.assertEqual([v["kind"] for v in vs[3:]], ["registry", "logs"])
+        self.assertEqual(vs[0]["file"], "协议.md")
+        self.assertEqual(layout.view_key(vs[0]), "doc:协议.md")
+
+    def test_normalize_garbage_gives_defaults(self):
+        for bad in (None, "x", 123, [], [1, 2], [{"kind": "doc", "file": "a\\b.md"}]):
+            vs = layout.normalize_views(bad)
+            self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs"])
+
+    def test_layout_per_dir_and_persist(self):
+        tmp = tempfile.TemporaryDirectory()
+        old = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = tmp.name
+        try:
+            cfg = config.load_config()
+            self.assertEqual(cfg["layouts"], {})
+            a, b = Path(tmp.name) / "a", Path(tmp.name) / "b"
+            views_a = layout.default_views()
+            views_a[0]["title"] = "总览"
+            views_a.append({"kind": "doc", "title": "备忘", "file": "备忘.md"})
+            views_a[1], views_a[2] = views_a[2], views_a[1]
+            layout.set_layout(cfg, a, views_a)
+            config.save_config(cfg)
+
+            cfg2 = config.load_config()
+            got_a = layout.get_layout(cfg2, a)
+            self.assertEqual([v["title"] for v in got_a], ["总览", "信箱", "登记表", "日志", "备忘"])
+            self.assertEqual(got_a[-1]["file"], "备忘.md")
+            # 另一个目录不受影响，仍是默认
+            self.assertEqual([v["kind"] for v in layout.get_layout(cfg2, b)], ["board", "registry", "mail", "logs"])
+            # 重新保存（如只改主题）不会丢布局
+            cfg2["theme"] = "dark"
+            config.save_config(cfg2)
+            self.assertEqual(layout.get_layout(config.load_config(), a)[0]["title"], "总览")
+        finally:
+            if old is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = old
+            tmp.cleanup()
+
+    def test_signature_watches_custom_doc(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scaffold.create_area(root / "资料")
+            area = root / "资料"
+            s1 = data.signature(area, ["备忘.md"])
+            s2 = data.signature(area, [])  # 没把 备忘.md 当栏目时不关心它
+            self.assertEqual(s1, s2)
+            p = area / "备忘.md"
+            p.write_text("# 备忘\n\n第一条\n", encoding="utf-8")
+            s3 = data.signature(area, ["备忘.md"])
+            self.assertNotEqual(s1, s3)
+            ok, txt = data.load_doc(area, "备忘.md")
+            self.assertTrue(ok and "第一条" in txt)
+            self.assertEqual(data.load_doc(area, "不存在.md"), (False, ""))
 
 
 class ThemeConfigTests(unittest.TestCase):

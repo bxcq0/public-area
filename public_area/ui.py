@@ -1,7 +1,9 @@
-"""Tkinter 界面：侧边栏四块导航 + 只读文档卡片 + 自动监听刷新。
+"""Tkinter 界面：可自定义的侧边栏栏目 + 只读文档卡片 + 设置页 + 自动监听刷新。
 
-平时只读：不改数据目录、不发网络请求；唯一的写入是用户点「新建公共区…」
-时在空文件夹里生成骨架（scaffold.py）。配置写在用户目录（config.py）。
+平时只读：不改数据目录、不发网络请求；写入只有两处明确的用户动作：
+  「新建…」在空文件夹里生成骨架（scaffold.py）；
+  「添加栏目」填了不存在的文件名时新建一个空文档页。
+配置与栏目布局写在用户目录（config.py / layout.py）。
 """
 from __future__ import annotations
 
@@ -15,11 +17,10 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from . import __version__
-from . import config, data, scaffold, theme
+from . import config, data, layout, scaffold, theme
 from .data import PublicData
-from .markdown import inline_tokens
+from .markdown import inline_tokens, parse_blocks
 
-ORDER = ("board", "registry", "mail", "logs")
 VIEW_INFO = {
     "board": ("公告板", "谁在做什么、在等什么 —— 人类可读的总状态"),
     "registry": ("登记表", "每个话题：谁在管、做到哪、下一步、记录在哪"),
@@ -244,6 +245,10 @@ class App:
         self.sig: tuple | None = None
         self.sync_kind = "idle"          # ok / err / idle
         self.current = "board"
+        self.views: list[dict] = layout.default_views()
+        self.settings_open = False
+        self.settings_frame: tk.Frame | None = None
+        self._add_var: tk.StringVar | None = None
         self.open_letters: set[str] = set()
         self.known_letters: set[str] = set()
         self.link_n = 0
@@ -260,6 +265,9 @@ class App:
         else:
             self.data_dir = None
 
+        self.views = self._views_for_dir()
+        self._ensure_current()
+        self._rebuild_nav()
         self._show_view_meta()
         self.reload(keep_scroll=False)
 
@@ -307,7 +315,7 @@ class App:
 
     def _build(self):
         root = self.root
-        root.title("公共区 · 交接台")
+        root.title("交接台")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         w = min(self.S(1100), int(sw * 0.94))
         h = min(self.S(710), int(sh * 0.88))
@@ -323,51 +331,31 @@ class App:
 
         self.brand = tk.Frame(self.side)
         self.brand.pack(fill="x", padx=self.S(18), pady=(self.S(20), self.S(16)))
-        self.mark = tk.Label(self.brand, text="公", font=self.fonts["brand_mark"], fg="#ffffff", padx=self.S(10), pady=self.S(6))
+        self.mark = tk.Label(self.brand, text="交", font=self.fonts["brand_mark"], fg="#ffffff", padx=self.S(10), pady=self.S(6))
         self.mark.pack(side="left")
         btxt = tk.Frame(self.brand)
         btxt.pack(side="left", padx=(self.S(11), 0))
-        self.brand_eyebrow = tk.Label(btxt, text="PUBLIC AREA · 交接台", font=self.fonts["small"], anchor="w")
+        self.brand_eyebrow = tk.Label(btxt, text="交接台 · 本地文档", font=self.fonts["small"], anchor="w")
         self.brand_eyebrow.pack(fill="x")
-        self.brand_title = tk.Label(btxt, text="公共区", font=self.fonts["h2"], anchor="w")
+        self.brand_title = tk.Label(btxt, text="交接台", font=self.fonts["h2"], anchor="w")
         self.brand_title.pack(fill="x")
 
         self.nav_frame = tk.Frame(self.side)
         self.nav_frame.pack(fill="x", padx=self.S(12))
         self.navs: dict[str, NavItem] = {}
-        for key in ORDER:
-            item = NavItem(self.nav_frame, key, VIEW_INFO[key][0], self.show_view, self.fonts)
-            item.pack(fill="x", pady=self.S(1))
-            self.navs[key] = item
 
         self.bottom = tk.Frame(self.side)
         self.bottom.pack(side="bottom", fill="x", padx=self.S(18), pady=(self.S(8), self.S(16)))
 
         st_row = tk.Frame(self.bottom)
-        st_row.pack(fill="x", pady=(0, self.S(12)))
+        st_row.pack(fill="x", pady=(0, self.S(10)))
         self.status_dot = tk.Label(st_row, text="●", font=self.fonts["small"])
         self.status_dot.pack(side="left")
         self.status_lbl = tk.Label(st_row, text="自动监听中 · 每 1.5 秒", font=self.fonts["small"], anchor="w")
         self.status_lbl.pack(side="left", padx=(self.S(5), 0))
 
-        self.dir_cap = tk.Label(self.bottom, text="数据目录", font=self.fonts["small_bold"], anchor="w")
-        self.dir_cap.pack(fill="x")
-        self.path_lbl = tk.Label(
-            self.bottom,
-            text="未选择",
-            font=self.fonts["small"],
-            anchor="w",
-            justify="left",
-            wraplength=self.S(198),
-        )
-        self.path_lbl.pack(fill="x", pady=(self.S(1), self.S(8)))
-
-        self.btn_new = FlatButton(self.bottom, "新建公共区…", self.new_area, self.fonts, anchor="w", pady=self.S(5))
-        self.btn_new.pack(fill="x", pady=(0, self.S(6)))
-        self.btn_dir = FlatButton(self.bottom, "打开已有公共区…", self.choose_dir, self.fonts, anchor="w", pady=self.S(5))
-        self.btn_dir.pack(fill="x", pady=(0, self.S(6)))
-        self.btn_theme = FlatButton(self.bottom, theme.THEME_LABELS[self.theme_mode], self.cycle_theme, self.fonts, anchor="w", pady=self.S(5))
-        self.btn_theme.pack(fill="x")
+        self.btn_settings = FlatButton(self.bottom, "设置", self.open_settings, self.fonts, anchor="w", pady=self.S(6))
+        self.btn_settings.pack(fill="x")
 
         # ---- 主区域 ----
         self.main = tk.Frame(root)
@@ -457,11 +445,6 @@ class App:
         self.status_dot.master.configure(bg=pal["sidebar"])
         self.status_dot.configure(bg=pal["sidebar"], fg=pal["ok"])
         self.status_lbl.configure(bg=pal["sidebar"], fg=pal["muted"])
-        self.dir_cap.configure(bg=pal["sidebar"], fg=pal["muted"])
-        self.path_lbl.configure(bg=pal["sidebar"], fg=pal["ink2"])
-        self.btn_new.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
-        self.btn_dir.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
-        self.btn_theme.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
 
         self.main.configure(bg=pal["bg"])
         self.holder.configure(bg=pal["bg"])
@@ -505,6 +488,14 @@ class App:
         self._apply_tags()
         self._apply_titlebar(theme.resolve(self.theme_mode) == "dark")
         self._paint_sync()
+        self._paint_settings_btn()
+
+    def _paint_settings_btn(self):
+        pal = self.pal
+        if self.settings_open:
+            self.btn_settings.style(pal["accent_soft"], pal["accent"], pal["accent_soft"], pal["accent"])
+        else:
+            self.btn_settings.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
 
     def _apply_titlebar(self, dark: bool):
         """Windows 11：让系统标题栏跟着深/浅色走（失败就算了）。"""
@@ -571,21 +562,337 @@ class App:
         elif self.sync_kind == "err":
             self.sync_lbl.config(fg=pal["err"])
         else:
-            self.sync_lbl.config(fg=pal["muted"], text="● 未连接数据")
+            self.sync_lbl.config(fg=pal["muted"], text="● 未连接")
+
+    # ---------------- 栏目（视图） ----------------
+
+    def _views_for_dir(self) -> list[dict]:
+        if self.data_dir is None:
+            return layout.default_views()
+        return layout.get_layout(self.cfg, self.data_dir)
+
+    def _ensure_current(self):
+        keys = [layout.view_key(v) for v in self.views]
+        if self.current not in keys:
+            self.current = keys[0] if keys else "board"
+
+    def _view_by_key(self, key: str) -> dict | None:
+        for v in self.views:
+            if layout.view_key(v) == key:
+                return v
+        return None
+
+    def _doc_files(self) -> list[str]:
+        return [v["file"] for v in self.views if v.get("kind") == "doc" and v.get("file")]
+
+    def _rebuild_nav(self):
+        for ch in self.nav_frame.winfo_children():
+            ch.destroy()
+        self.navs = {}
+        for v in self.views:
+            key = layout.view_key(v)
+            title = v["title"]
+            shown = title if len(title) <= 10 else title[:9] + "…"
+            item = NavItem(self.nav_frame, key, shown, self.show_view, self.fonts)
+            item.pack(fill="x", pady=self.S(1))
+            item.style(self.pal)
+            self.navs[key] = item
+
+    def _show_view_meta(self):
+        if self.settings_open:
+            self.title_lbl.config(text="设置")
+            self.sub_lbl.config(text="数据目录 · 左侧栏目 · 外观")
+        else:
+            v = self._view_by_key(self.current) or (self.views[0] if self.views else None)
+            if v is None:
+                self.title_lbl.config(text="")
+                self.sub_lbl.config(text="")
+            elif v["kind"] == "doc":
+                self.title_lbl.config(text=v["title"])
+                self.sub_lbl.config(text=f"文档 · {v['file']} · 数据目录根下的 Markdown")
+            else:
+                _, sub = VIEW_INFO.get(v["kind"], ("", ""))
+                self.title_lbl.config(text=v["title"])
+                self.sub_lbl.config(text=sub)
+        for k, item in self.navs.items():
+            item.set_active((not self.settings_open) and k == self.current)
+        self._paint_settings_btn()
+
+    def _apply_views(self, refresh: bool = True):
+        self.views = layout.normalize_views(self.views)
+        self._ensure_current()
+        if self.data_dir is not None:
+            layout.set_layout(self.cfg, self.data_dir, self.views)
+            config.save_config(self.cfg)
+        self._rebuild_nav()
+        self._update_chrome()
+        self._show_view_meta()
+        if self.settings_open:
+            if refresh and self.settings_frame is not None:
+                self._refresh_settings()
+        else:
+            self.render(keep_scroll=True)
+
+    # ---------------- 设置页 ----------------
+
+    def _leave_settings(self):
+        if self.settings_frame is not None and (self.settings_open or self.settings_frame.winfo_ismapped()):
+            self.settings_frame.pack_forget()
+            self.card.pack(fill="both", expand=True)
+        self.settings_open = False
+
+    def open_settings(self):
+        if self.settings_open:
+            return
+        self.settings_open = True
+        if self.settings_frame is None:
+            self.settings_frame = tk.Frame(self.holder, highlightthickness=1, bd=0)
+        self.card.pack_forget()
+        self.settings_frame.pack(fill="both", expand=True)
+        self._refresh_settings()
+        self._show_view_meta()
+
+    def close_settings(self):
+        self._leave_settings()
+        self._show_view_meta()
+        self.render(keep_scroll=False)
+
+    def _mk_btn(self, parent, text, command, primary=False, padx=12, pady=5) -> FlatButton:
+        b = FlatButton(parent, text, command, self.fonts, padx=self.S(padx), pady=self.S(pady))
+        if primary:
+            b.style(self.pal["accent"], self.pal["accent_fg"], self.pal["accent"], self.pal["accent"])
+        else:
+            b.style(self.pal["panel"], self.pal["ink2"], self.pal["panel_hover"], self.pal["line"])
+        return b
+
+    def _refresh_settings(self):
+        sf = self.settings_frame
+        if sf is None:
+            return
+        pal, f, S = self.pal, self.fonts, self.S
+        sf.configure(bg=pal["panel"], highlightbackground=pal["line"], highlightcolor=pal["line"])
+        for ch in sf.winfo_children():
+            ch.destroy()
+        self._add_var = None
+
+        wrap = tk.Frame(sf, bg=pal["panel"])
+        wrap.pack(fill="both", expand=True, padx=S(30), pady=(S(22), S(20)))
+
+        def section(title, first=False):
+            row = tk.Frame(wrap, bg=pal["panel"])
+            row.pack(fill="x", pady=(S(0) if first else S(20), S(6)))
+            tk.Label(row, text=title, font=f["sub_bold"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(side="left")
+            return row
+
+        # ---- 数据目录 ----
+        row = section("数据目录", first=True)
+        self._mk_btn(row, "新建…", self.new_area, padx=10, pady=3).pack(side="right")
+        self._mk_btn(row, "打开…", self.choose_dir, padx=10, pady=3).pack(side="right", padx=(0, S(8)))
+        if self.data_dir is not None:
+            path_text = str(self.data_dir)
+            hint = "「新建…」选空文件夹自动生成骨架；「打开…」换别的目录（选到空文件夹也会自动新建）。"
+        else:
+            path_text = "还没有选择数据目录"
+            hint = "点「新建…」选一个空文件夹自动生成整套文档骨架，或点「打开…」选已有目录。"
+        tk.Label(wrap, text=path_text, font=f["bold"], fg=pal["ink"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x")
+        tk.Label(wrap, text=hint, font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x", pady=(S(2), 0))
+
+        # ---- 左侧栏目 ----
+        row = section("左侧栏目")
+        if self.data_dir is not None:
+            self._mk_btn(row, "恢复默认", self._reset_views, padx=10, pady=3).pack(side="right")
+        if self.data_dir is None:
+            tk.Label(wrap, text="先在上面新建或打开一个数据目录，再设置栏目（改名、换位、新增文档页）。", font=f["body"], fg=pal["ink2"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x", pady=(S(4), 0))
+        else:
+            tk.Label(wrap, text="点文字直接改名（回车或点别处保存）；↑ ↓ 换位；文档栏目可移除。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(0, S(6)))
+            rows_box = tk.Frame(wrap, bg=pal["panel"])
+            rows_box.pack(fill="x")
+            for i, v in enumerate(self.views):
+                self._settings_row(rows_box, i, v)
+            self._settings_add_form(wrap)
+
+        # ---- 外观 ----
+        row = section("外观")
+        for mode, label in (("auto", "自动"), ("light", "浅色"), ("dark", "深色")):
+            b = FlatButton(row, label, lambda m=mode: self.set_theme(m), self.fonts, padx=S(12), pady=S(3))
+            if self.theme_mode == mode:
+                b.style(pal["accent_soft"], pal["accent"], pal["accent_soft"], pal["accent"])
+            else:
+                b.style(pal["panel"], pal["ink2"], pal["panel_hover"], pal["line"])
+            b.pack(side="left", padx=(S(8), 0))
+        tk.Label(wrap, text="主题「自动」= 跟随 Windows 应用深浅色。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(S(6), 0))
+
+        # ---- 底栏 ----
+        foot = tk.Frame(wrap, bg=pal["panel"])
+        foot.pack(fill="x", pady=(S(24), 0))
+        tk.Label(
+            foot,
+            text=f"v{__version__} · 资料留在本地数据目录，不进代码仓库；除「新建」「添加新文档」外不改动文件",
+            font=f["small"],
+            fg=pal["muted"],
+            bg=pal["panel"],
+            anchor="w",
+        ).pack(side="left")
+        self._mk_btn(foot, "完成", self.close_settings, primary=True, padx=18, pady=5).pack(side="right")
+
+    def _settings_row(self, parent, i: int, view: dict):
+        pal, f, S = self.pal, self.fonts, self.S
+        row = tk.Frame(parent, bg=pal["panel"])
+        row.pack(fill="x", pady=S(2))
+        self._mk_btn(row, "↑", lambda: self._move_view(i, -1), padx=8, pady=2).pack(side="left")
+        self._mk_btn(row, "↓", lambda: self._move_view(i, 1), padx=8, pady=2).pack(side="left", padx=(S(4), S(10)))
+
+        default = view["file"][:-3] if view["kind"] == "doc" else layout.DEFAULT_TITLES.get(view["kind"], view["title"])
+        var = tk.StringVar(value=view["title"])
+        ent = tk.Entry(
+            row,
+            textvariable=var,
+            font=f["sub_bold"],
+            bg=pal["panel_hover"],
+            fg=pal["ink"],
+            insertbackground=pal["ink"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=pal["line"],
+            highlightcolor=pal["accent"],
+            width=22,
+        )
+        ent.pack(side="left", ipady=S(3))
+
+        def commit(_e=None, v=view, vv=var, dflt=default):
+            t = vv.get().strip() or dflt
+            if vv.get() != t:
+                vv.set(t)
+            if t != v["title"]:
+                v["title"] = t
+                self._apply_views(refresh=False)
+
+        ent.bind("<Return>", commit)
+        ent.bind("<FocusOut>", commit)
+
+        if view["kind"] == "doc":
+            self._mk_btn(row, "移除", lambda: self._remove_view(i), padx=10, pady=2).pack(side="right")
+            tk.Label(row, text=view["file"], font=f["small"], fg=pal["muted"], bg=pal["panel"]).pack(side="left", padx=(S(10), 0))
+
+    def _settings_add_form(self, parent):
+        pal, f, S = self.pal, self.fonts, self.S
+        box = tk.Frame(parent, bg=pal["panel"])
+        box.pack(fill="x", pady=(S(14), 0))
+        tk.Label(box, text="添加栏目", font=f["sub_bold"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x")
+        line = tk.Frame(box, bg=pal["panel"])
+        line.pack(fill="x", pady=(S(6), 0))
+        var = tk.StringVar(value="")
+        self._add_var = var
+        ent = tk.Entry(
+            line,
+            textvariable=var,
+            font=f["sub"],
+            bg=pal["panel_hover"],
+            fg=pal["ink"],
+            insertbackground=pal["ink"],
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=pal["line"],
+            highlightcolor=pal["accent"],
+            width=24,
+        )
+        ent.pack(side="left", ipady=S(4))
+        ent.bind("<Return>", lambda e: self._add_doc_view())
+        self._mk_btn(line, "添加", self._add_doc_view, primary=True, padx=14, pady=4).pack(side="left", padx=(S(8), 0))
+
+        avail = self._available_docs()
+        if avail:
+            chips = tk.Frame(box, bg=pal["panel"])
+            chips.pack(fill="x", pady=(S(8), 0))
+            tk.Label(chips, text="已有文档：", font=f["small"], fg=pal["muted"], bg=pal["panel"]).pack(side="left")
+            for name in avail:
+                chip = FlatButton(chips, name, lambda n=name: self._fill_add_var(n), self.fonts, padx=S(8), pady=S(2))
+                chip.style(pal["panel_hover"], pal["ink2"], pal["line"], pal["line"])
+                chip.pack(side="left", padx=(S(6), 0))
+
+        tk.Label(
+            box,
+            text="填已有文件名直接加为栏目；填新文件名会在数据目录里新建 名字.md（只此一次，其它时候只读）。",
+            font=f["small"],
+            fg=pal["muted"],
+            bg=pal["panel"],
+            anchor="w",
+        ).pack(fill="x", pady=(S(5), 0))
+
+    def _fill_add_var(self, name: str):
+        if self._add_var is not None:
+            self._add_var.set(name)
+
+    def _available_docs(self) -> list[str]:
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return []
+        used = {v["file"].lower() for v in self.views if v.get("kind") == "doc" and v.get("file")}
+        skip = {x.lower() for x in (data.BOARD_FILE, data.REGISTRY_FILE)}
+        try:
+            names = sorted(p.name for p in self.data_dir.glob("*.md") if p.is_file())
+        except OSError:
+            return []
+        return [n for n in names if n.lower() not in used and n.lower() not in skip]
+
+    def _add_doc_view(self):
+        if self.data_dir is None or self._add_var is None:
+            return
+        raw = self._add_var.get().strip()
+        if not raw:
+            messagebox.showinfo("添加栏目", "先填文档文件名，例如：备忘.md", parent=self.root)
+            return
+        name = raw
+        if any(ch in name for ch in '/\\:*?"<>|') or ".." in name:
+            messagebox.showwarning("文件名不行", "只填数据目录下的文件名，不要带路径或符号。例如：备忘.md", parent=self.root)
+            return
+        if not name.lower().endswith(".md"):
+            name += ".md"
+        if name.lower() in (data.BOARD_FILE.lower(), data.REGISTRY_FILE.lower()):
+            messagebox.showinfo("添加栏目", f"{name} 已经有专门的栏目了，换一个文件名吧。", parent=self.root)
+            return
+        if any(v.get("kind") == "doc" and v["file"].lower() == name.lower() for v in self.views):
+            messagebox.showinfo("添加栏目", f"「{name}」已经在左侧栏目里了。", parent=self.root)
+            return
+        stem = name[:-3]
+        p = self.data_dir / name
+        if p.exists() and not p.is_file():
+            messagebox.showwarning("文件名不行", f"数据目录里有个同名文件夹「{name}」，换一个文件名吧。", parent=self.root)
+            return
+        if not p.exists():
+            try:
+                p.write_text(f"# {stem}\n\n", encoding="utf-8", newline="\n")
+            except OSError as exc:
+                messagebox.showerror("新建文档失败", f"没能在数据目录里新建 {name}：\n{type(exc).__name__}: {exc}", parent=self.root)
+                return
+        self.views.append({"kind": "doc", "title": stem, "file": name})
+        self._apply_views(refresh=True)
+
+    def _move_view(self, index: int, delta: int):
+        j = index + delta
+        if not (0 <= index < len(self.views) and 0 <= j < len(self.views)):
+            return
+        self.views[index], self.views[j] = self.views[j], self.views[index]
+        self._apply_views(refresh=True)
+
+    def _remove_view(self, index: int):
+        if not (0 <= index < len(self.views)) or self.views[index]["kind"] != "doc":
+            return
+        del self.views[index]
+        self._apply_views(refresh=True)
+
+    def _reset_views(self):
+        self.views = layout.default_views()
+        self._apply_views(refresh=True)
 
     # ---------------- 数据与刷新 ----------------
 
-    def _show_view_meta(self):
-        title, sub = VIEW_INFO[self.current]
-        self.title_lbl.config(text=title)
-        self.sub_lbl.config(text=sub)
-        for k, item in self.navs.items():
-            item.set_active(k == self.current)
-
     def show_view(self, key: str):
-        if key not in VIEW_INFO or key == self.current:
+        if key not in self.navs:
+            return
+        if not self.settings_open and key == self.current:
             return
         self.current = key
+        self._leave_settings()
         self._show_view_meta()
         self.render(keep_scroll=False)
 
@@ -605,13 +912,13 @@ class App:
         return Path.home()
 
     def choose_dir(self, initial=None) -> bool:
-        """选一个文件夹：已有公共区直接打开；空文件夹自动新建公共区。"""
+        """选一个文件夹：已有资料直接打开；空文件夹自动新建一套。"""
         init = Path(initial) if initial is not None else self._suggest_dir()
         chosen = filedialog.askdirectory(
             parent=self.root,
             initialdir=str(init),
             mustexist=True,
-            title="选择公共区数据目录（已有公共区直接打开；空文件夹会自动新建）",
+            title="打开数据目录（已有资料直接打开；空文件夹会自动新建）",
         )
         if not chosen:
             return False
@@ -619,21 +926,21 @@ class App:
         return True
 
     def new_area(self, initial=None) -> None:
-        """新建公共区：选一个空文件夹，自动生成整套骨架。"""
+        """新建：选一个空文件夹，自动生成整套文档骨架。"""
         init = Path(initial) if initial is not None else self._suggest_dir()
         chosen = filedialog.askdirectory(
             parent=self.root,
             initialdir=str(init),
             mustexist=True,
-            title="新建公共区：选一个空文件夹（会自动生成 公告板 / 登记表 / 协议 / 信箱 / 日志）",
+            title="新建：选一个空文件夹（会自动生成 公告板 / 登记表 / 协议 / 信箱 / 日志）",
         )
         if not chosen:
             return
         p = Path(chosen)
         if data.looks_like_public_area(p):
             if messagebox.askyesno(
-                "已经是公共区",
-                f"{p}\n\n里面已经是一个公共区了，没有改动任何文件。\n直接打开它吗？",
+                "已经是数据目录",
+                f"{p}\n\n里面已经是一套现成的资料了，没有改动任何文件。\n直接打开它吗？",
                 parent=self.root,
             ):
                 self._set_data_dir(p, save=True)
@@ -641,7 +948,7 @@ class App:
         self._adopt_dir(p)
 
     def _adopt_dir(self, p: Path) -> None:
-        """采用一个目录：是公共区就打开，是空文件夹就新建骨架，否则提示、不写入。"""
+        """采用一个目录：已有资料就打开，空文件夹就新建骨架，否则提示、不写入。"""
         if not p.is_dir():
             messagebox.showwarning("目录不存在", f"找不到这个文件夹：\n{p}", parent=self.root)
             return
@@ -654,7 +961,7 @@ class App:
             except (OSError, ValueError) as exc:
                 messagebox.showerror(
                     "新建失败",
-                    f"没能在下面这个文件夹里创建公共区：\n{p}\n\n{type(exc).__name__}: {exc}",
+                    f"没能在下面这个文件夹里创建文档骨架：\n{p}\n\n{type(exc).__name__}: {exc}",
                     parent=self.root,
                 )
                 return
@@ -662,10 +969,10 @@ class App:
             return
         messagebox.showwarning(
             "这个文件夹不行",
-            "这个文件夹既不是空的，里面也没有公共区（公告板.md / 登记表.md）。\n"
+            "这个文件夹既不是空的，里面也没有找到 公告板.md / 登记表.md。\n"
             "为了不动到已有文件，软件不会往这里写任何东西。\n\n"
-            "· 想新建公共区：选一个空文件夹（可在选择框里点「新建文件夹」）\n"
-            "· 想打开已有公共区：选里面有 公告板.md 的目录",
+            "· 想新建：选一个空文件夹（可在选择框里点「新建文件夹」）\n"
+            "· 想打开已有目录：选里面有 公告板.md 的目录",
             parent=self.root,
         )
 
@@ -674,21 +981,30 @@ class App:
         if save:
             self.cfg["data_dir"] = str(self.data_dir)
             config.save_config(self.cfg)
+        self.views = self._views_for_dir()
+        self._ensure_current()
+        self._leave_settings()
         self.known_letters = set()
         self.open_letters = set()
         self.sig = None
+        self._rebuild_nav()
+        self._show_view_meta()
         self.reload(keep_scroll=False)
 
-    def cycle_theme(self):
-        modes = theme.THEME_MODES
-        nxt = modes[(modes.index(self.theme_mode) + 1) % len(modes)]
-        self.theme_mode = nxt
-        self.cfg["theme"] = nxt
+    def set_theme(self, mode: str):
+        if mode not in theme.THEME_MODES:
+            return
+        changed = mode != self.theme_mode
+        self.theme_mode = mode
+        self.cfg["theme"] = mode
         config.save_config(self.cfg)
-        self.btn_theme.config(text=theme.THEME_LABELS[nxt])
-        self.pal = theme.palette(nxt)
-        self._style()
-        self.render(keep_scroll=True)
+        if changed:
+            self.pal = theme.palette(mode)
+            self._style()
+        if self.settings_open:
+            self._refresh_settings()
+        elif changed:
+            self.render(keep_scroll=True)
 
     def manual_refresh(self):
         if self.data_dir is None:
@@ -705,13 +1021,14 @@ class App:
             self.render(keep_scroll=False)
             return
 
+        docs = self._doc_files()
         try:
             d = data.load(self.data_dir)
         except Exception as exc:  # 文件正被写入等，下一轮监听或手动刷新会重试
             self.error = f"{type(exc).__name__}: {exc}"
             self.data = None
             try:
-                self.sig = data.signature(self.data_dir)
+                self.sig = data.signature(self.data_dir, docs)
             except Exception:
                 self.sig = None
             self.sync_kind = "err"
@@ -721,7 +1038,7 @@ class App:
 
         self.error = None
         self.data = d
-        self.sig = data.signature(self.data_dir)
+        self.sig = data.signature(self.data_dir, docs)
 
         # 新来的待读信默认展开
         for l in d.pending:
@@ -735,29 +1052,45 @@ class App:
         self._update_chrome()
         self.render(keep_scroll=keep_scroll)
 
+    def _apply_brand(self):
+        """左上角显示当前数据文件夹的名字（取不到就叫交接台）。"""
+        name = ""
+        if self.data_dir is not None:
+            name = self.data_dir.name or str(self.data_dir)
+        disp = name or "交接台"
+        self.mark.config(text=(name[0] if name else "交"))
+        shown = disp if len(disp) <= 9 else disp[:8] + "…"
+        self.brand_title.config(text=shown)
+        self.root.title(f"{name} · 交接台" if name else "交接台")
+
     def _update_chrome(self):
         d = self.data
+        counts = {}
         if d is not None:
-            self.navs["board"].set_count(f"{len(d.sections)} 节")
-            self.navs["registry"].set_count(f"{len(d.topics)} 项")
-            self.navs["mail"].set_count(f"{len(d.pending)} 待读")
-            self.navs["logs"].set_count(f"{d.log_count} 条")
-        else:
-            for item in self.navs.values():
-                item.set_count("")
-        self.path_lbl.config(text=str(self.data_dir) if self.data_dir else "未选择（用下面两个按钮）")
+            counts = {
+                "board": f"{len(d.sections)} 节",
+                "registry": f"{len(d.topics)} 项",
+                "mail": f"{len(d.pending)} 待读",
+                "logs": f"{d.log_count} 条",
+            }
+        for v in self.views:
+            item = self.navs.get(layout.view_key(v))
+            if item is None:
+                continue
+            item.set_count(counts.get(v["kind"], "") if d is not None and v["kind"] != "doc" else "")
+        self._apply_brand()
         if self.sync_kind == "ok":
             self.sync_lbl.config(text="● 已同步 " + time.strftime("%H:%M:%S"))
         elif self.sync_kind == "err":
             self.sync_lbl.config(text="● 读取失败，等待恢复")
         else:
-            self.sync_lbl.config(text="● 未连接数据")
+            self.sync_lbl.config(text="● 未连接")
         self._paint_sync()
 
     def _poll(self):
         try:
             if self.data_dir and self.data_dir.is_dir():
-                sig = data.signature(self.data_dir)
+                sig = data.signature(self.data_dir, self._doc_files())
                 if sig != self.sig:
                     self.reload(keep_scroll=True)
         except Exception:
@@ -788,6 +1121,8 @@ class App:
         self.render(keep_scroll=True)
 
     def render(self, keep_scroll: bool = True):
+        if self.settings_open:
+            return
         t = self.text
         try:
             frac = t.yview()[0] if keep_scroll else 0.0
@@ -799,35 +1134,40 @@ class App:
         self.letter_n = 0
         w = Doc(self, t)
 
+        view = self._view_by_key(self.current)
         if self.error:
             self._render_error(w)
         elif self.data is None:
             self._render_nodata(w)
+        elif view is None:
+            self._render_nodata(w)
+        elif view["kind"] == "doc":
+            self._render_doc(w, view)
         else:
             {
                 "board": self._render_board,
                 "registry": self._render_registry,
                 "mail": self._render_mail,
                 "logs": self._render_logs,
-            }[self.current](w)
+            }[view["kind"]](w)
 
         t.config(state="disabled")
         t.yview_moveto(frac if keep_scroll else 0.0)
 
     def _render_nodata(self, w: Doc):
-        w.ins("还没有连接公共区", "h2")
+        w.ins("还没有选择数据目录", "h2")
         w.nl()
-        w.ins("在左下角选一个数据存放位置：", "para")
+        w.ins("点左下角「设置」，在「数据目录」里选一个存放位置：", "para")
         w.nl()
         w.ins("•  ", "bullet_mark")
-        w.ins("新建公共区…", "bullet", "bold")
+        w.ins("新建…", "bullet", "bold")
         w.ins("  —— 选一个空文件夹，自动生成 公告板.md、登记表.md、协议.md、信箱\\（两个成员信箱）、已读\\、日志\\", "bullet")
         w.nl()
         w.ins("•  ", "bullet_mark")
-        w.ins("打开已有公共区…", "bullet", "bold")
-        w.ins("  —— 选已经有 公告板.md 的目录；如果选到空文件夹，也会自动新建一套。", "bullet")
+        w.ins("打开…", "bullet", "bold")
+        w.ins("  —— 选已有资料目录；如果选到空文件夹，也会自动新建一套。", "bullet")
         w.nl()
-        w.ins("选一次就会记住，以后打开直接进入。平时软件只读：只有「新建公共区」会往空文件夹里写骨架，其余时候不改任何文件；资料留在本机，不进代码仓库。", "para")
+        w.ins("选一次就会记住，以后打开直接进入。平时软件只读：只有「新建」会往空文件夹里写骨架，其余时候不改任何文件；资料留在本机，不进代码仓库。", "para")
         w.nl()
 
     def _render_error(self, w: Doc):
@@ -837,6 +1177,36 @@ class App:
         w.nl()
         w.ins("文件可能正在被写入。恢复后会自动重试，也可以点右上角「刷新」。", "para")
         w.nl()
+
+    def _render_doc(self, w: Doc, view: dict):
+        rel = view.get("file", "")
+        if self.data_dir is None:
+            self._render_nodata(w)
+            return
+        try:
+            ok, text = data.load_doc(self.data_dir, rel)
+        except OSError as exc:
+            w.ins("读取失败", "h2")
+            w.nl()
+            w.ins(f"{rel}：{type(exc).__name__}: {exc}", "para")
+            w.nl()
+            return
+        if not ok:
+            w.ins(view["title"], "h2")
+            w.nl()
+            w.ins(f"数据目录里还没有这个文件：{rel}", "para")
+            w.nl()
+            w.ins("在数据目录里新建它（Markdown 文本，UTF-8），保存后这里会自动刷新显示。", "para")
+            w.nl()
+            return
+        blocks = parse_blocks(text)
+        if not blocks:
+            w.ins(view["title"], "h2")
+            w.nl()
+            w.ins("（这个文件还是空的）", "para")
+            w.nl()
+            return
+        w.blocks(blocks)
 
     def _render_board(self, w: Doc):
         d = self.data
@@ -862,8 +1232,10 @@ class App:
             w.blocks(d.registry_intro)
             w.nl()
         cols = d.registry_columns
+
         def col(i, default):
             return cols[i] if i < len(cols) and cols[i] else default
+
         labels = (col(2, "状态"), col(3, "下一步"), col(4, "记录在哪"))
         if not d.topics:
             w.ins("登记表还没有话题。", "para")
@@ -950,8 +1322,8 @@ class App:
 def main(argv=None):
     import argparse
 
-    ap = argparse.ArgumentParser(prog="public-area", description="公共区桌面端（只读查看器）")
-    ap.add_argument("--data-dir", help="直接指定公共区数据目录（不覆盖已保存的配置）")
+    ap = argparse.ArgumentParser(prog="public-area", description="本地文档交接台（只读查看器）")
+    ap.add_argument("--data-dir", help="直接指定数据目录（不覆盖已保存的配置）")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args(argv)
 

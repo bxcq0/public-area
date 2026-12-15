@@ -2,8 +2,9 @@
 
 位置：%APPDATA%\\PublicArea\\config.json
 字段：
-    data_dir  公共区数据目录（绝对路径）
+    data_dir  数据目录（绝对路径）
     theme     auto / light / dark
+    layouts   左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
 """
 from __future__ import annotations
 
@@ -14,23 +15,28 @@ from pathlib import Path
 APP_DIR_NAME = "PublicArea"
 DEFAULT_SUGGEST = Path(r"D:\data\公共区")
 
-_DEFAULTS = {"data_dir": "", "theme": "auto"}
-
 
 def config_path() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home() / ".config")
     return Path(base) / APP_DIR_NAME / "config.json"
 
 
+def _defaults() -> dict:
+    return {"data_dir": "", "theme": "auto", "layouts": {}}
+
+
 def load_config() -> dict:
-    cfg = dict(_DEFAULTS)
+    cfg = _defaults()
     p = config_path()
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            for k in _DEFAULTS:
-                if k in raw and isinstance(raw[k], str):
-                    cfg[k] = raw[k]
+            if isinstance(raw.get("data_dir"), str):
+                cfg["data_dir"] = raw["data_dir"]
+            if isinstance(raw.get("theme"), str):
+                cfg["theme"] = raw["theme"]
+            if isinstance(raw.get("layouts"), dict):
+                cfg["layouts"] = raw["layouts"]
     except (OSError, ValueError):
         pass
     return cfg
@@ -40,7 +46,12 @@ def save_config(cfg: dict) -> None:
     p = config_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        out = {k: str(cfg.get(k, _DEFAULTS[k])) for k in _DEFAULTS}
+        layouts = cfg.get("layouts")
+        out = {
+            "data_dir": str(cfg.get("data_dir", "")),
+            "theme": str(cfg.get("theme", "auto")),
+            "layouts": layouts if isinstance(layouts, dict) else {},
+        }
         p.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         # 配置写不进去不该影响使用（下次重新选目录即可）
