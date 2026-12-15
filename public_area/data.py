@@ -54,7 +54,7 @@ class Letter:
 
     @property
     def pending(self) -> bool:
-        return self.folder in ("Kai", "DSH")
+        return self.folder != READ_DIR
 
 
 @dataclass
@@ -130,10 +130,18 @@ def signature(src: Path | None) -> tuple:
         if p.is_file():
             add(p)
 
-    for sub in (LOG_DIR, Path(MAIL_DIR) / "Kai", Path(MAIL_DIR) / "DSH", Path(READ_DIR)):
+    dirs: list[Path] = []
+    for sub in (LOG_DIR, READ_DIR):
         d = src / sub
-        if not d.is_dir():
-            continue
+        if d.is_dir():
+            dirs.append(d)
+    mail_root = src / MAIL_DIR
+    if mail_root.is_dir():  # 信箱下每个子文件夹 = 某个成员的信箱（名字不限）
+        try:
+            dirs.extend(sorted(p for p in mail_root.iterdir() if p.is_dir()))
+        except OSError:
+            pass
+    for d in dirs:
         try:
             names = sorted(os.listdir(d))
         except OSError:
@@ -280,13 +288,26 @@ def parse_letter(path: Path, folder: str) -> Letter:
 def collect_mail(src: Path) -> tuple[list[Letter], list[Letter]]:
     pending: list[Letter] = []
     read_list: list[Letter] = []
-    for folder, bucket in (("Kai", pending), ("DSH", pending), ("已读", read_list)):
-        d = (src / MAIL_DIR / folder) if folder != READ_DIR else (src / READ_DIR)
-        if not d.is_dir():
-            continue
+    mail_root = src / MAIL_DIR
+    if mail_root.is_dir():
+        # 信箱下任意子文件夹都是待读（文件夹名 = 收件人），不写死成员名
+        try:
+            boxes = sorted(p for p in mail_root.iterdir() if p.is_dir())
+        except OSError:
+            boxes = []
+        for d in boxes:
+            # 兼容旧结构：信箱下若还有「已读」子文件夹，里面的信归入已读，不算待读
+            bucket = read_list if d.name == READ_DIR else pending
+            for p in sorted(d.glob("*.md")):
+                try:
+                    bucket.append(parse_letter(p, d.name))
+                except OSError:
+                    continue
+    d = src / READ_DIR
+    if d.is_dir():
         for p in sorted(d.glob("*.md")):
             try:
-                bucket.append(parse_letter(p, folder))
+                read_list.append(parse_letter(p, READ_DIR))
             except OSError:
                 continue
     pending.sort(key=lambda x: (x.time, x.file), reverse=True)
@@ -298,10 +319,11 @@ _LOG_ENTRY = re.compile(r"^-\s*(\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2})\s*(.*)$")
 _KNOWN_SPEAKERS = ("DSH", "Kai", "阿深")
 
 
-def parse_logs(log_dir: Path) -> list[LogMonth]:
+def parse_logs(log_dir: Path, speakers=()) -> list[LogMonth]:
     months: list[LogMonth] = []
     if not log_dir.is_dir():
         return months
+    names = _KNOWN_SPEAKERS + tuple(s for s in speakers if s)
     for p in sorted(log_dir.glob("*.md"), reverse=True):
         try:
             text = read_text(p)
@@ -320,7 +342,7 @@ def parse_logs(log_dir: Path) -> list[LogMonth]:
                 rest = m.group(2).strip()
                 who, content = "", rest
                 mm = re.match(r"^([^：:]{1,24})[：:]\s*(.*)$", rest)
-                if mm and mm.group(1).strip().startswith(_KNOWN_SPEAKERS):
+                if mm and mm.group(1).strip().startswith(names):
                     who = mm.group(1).strip()
                     content = mm.group(2).strip()
                 cur = LogEntry(time=m.group(1), who=who, text=content)
@@ -355,5 +377,10 @@ def load(src: Path) -> PublicData:
         ) = parse_registry(read_text(reg_file))
 
     d.pending, d.read = collect_mail(src)
-    d.logs = parse_logs(src / LOG_DIR)
+    # 日志里的发言人：已知名字 + 成员名（公告板小节标题 / 信箱文件夹 / 信件收发人）
+    speakers = {s.title for s in d.sections}
+    speakers.update(l.folder for l in d.pending if l.folder != READ_DIR)
+    for l in (*d.pending, *d.read):
+        speakers.update(x for x in (l.sender, l.receiver) if x)
+    d.logs = parse_logs(src / LOG_DIR, tuple(sorted(speakers)))
     return d

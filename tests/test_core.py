@@ -3,11 +3,12 @@
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from public_area import config, data, markdown, theme  # noqa: E402
+from public_area import config, data, markdown, scaffold, theme  # noqa: E402
 
 
 class MarkdownTests(unittest.TestCase):
@@ -126,6 +127,78 @@ class DataTests(unittest.TestCase):
         self.assertEqual(d.topics, [])
         self.assertEqual(d.pending, [])
         self.assertEqual(d.logs, [])
+
+
+class ScaffoldTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.area = self.root / "新公共区"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_create_and_load(self):
+        scaffold.create_area(self.area, now=datetime(2026, 12, 15, 15, 30))
+        for rel in ("公告板.md", "登记表.md", "协议.md", "信箱/读我.md", "日志/2026-12.md"):
+            self.assertTrue((self.area / rel).is_file(), rel)
+        for rel in ("信箱/成员A", "信箱/成员B", "已读"):
+            self.assertTrue((self.area / rel).is_dir(), rel)
+        self.assertTrue(data.looks_like_public_area(self.area))
+
+        d = data.load(self.area)
+        self.assertEqual([s.title for s in d.sections], ["成员A", "成员B", "共享情报"])
+        self.assertEqual(d.sections[0].updated, "2026-12-15 15:30")
+        self.assertEqual(d.topics, [])
+        self.assertEqual(d.registry_columns, ["话题", "谁在管", "状态", "下一步", "记录在哪"])
+        self.assertEqual(d.pending, [])
+        self.assertEqual(d.log_count, 1)
+        self.assertIn("公共区已创建", d.logs[0].entries[0].text)
+
+    def test_refuse_non_empty_and_keep_files(self):
+        self.area.mkdir()
+        keep = self.area / "笔记.md"
+        keep.write_text("原有内容", encoding="utf-8")
+        with self.assertRaises(FileExistsError):
+            scaffold.create_area(self.area)
+        self.assertEqual(keep.read_text(encoding="utf-8"), "原有内容")
+        self.assertEqual(sorted(p.name for p in self.area.iterdir()), ["笔记.md"])
+
+    def test_ignore_system_junk_when_empty(self):
+        self.area.mkdir()
+        (self.area / "Thumbs.db").write_bytes(b"x")
+        (self.area / "desktop.ini").write_text("x", encoding="utf-8")
+        (self.area / ".hidden").write_text("x", encoding="utf-8")
+        self.assertTrue(scaffold.is_empty_dir(self.area))
+        scaffold.create_area(self.area)
+        self.assertTrue((self.area / "公告板.md").is_file())
+
+    def test_custom_members_mail_and_logs(self):
+        scaffold.create_area(self.area, members=("小王", "小李"), now=datetime(2026, 12, 15, 15, 30))
+        (self.area / "信箱" / "小王" / "2026-12-15-1600-交接.md").write_text(
+            "---\nfrom: 小李\nto: 小王\ntime: 2026-12-15 16:00\nsubject: 交接\n---\n\n正文\n",
+            encoding="utf-8",
+        )
+        s1 = data.signature(self.area)
+        with open(self.area / "日志" / "2026-12.md", "a", encoding="utf-8") as fh:
+            fh.write("- 12-15 16:05 小李：接手任务\n")
+        self.assertNotEqual(s1, data.signature(self.area))
+
+        d = data.load(self.area)
+        self.assertEqual([l.folder for l in d.pending], ["小王"])
+        self.assertEqual((d.pending[0].sender, d.pending[0].receiver), ("小李", "小王"))
+        self.assertTrue(d.pending[0].pending)
+        self.assertEqual(d.log_count, 2)
+        self.assertEqual(d.logs[0].entries[0].who, "小李")
+        self.assertEqual(d.logs[0].entries[0].text, "接手任务")
+        self.assertEqual([s.title for s in d.sections], ["小王", "小李", "共享情报"])
+
+    def test_bad_members(self):
+        with self.assertRaises(ValueError):
+            scaffold.create_area(self.area, members=("同名", "同名"))
+        with self.assertRaises(ValueError):
+            scaffold.create_area(self.area, members=("a/b", "c"))
+        self.assertFalse(self.area.exists())
 
 
 class ThemeConfigTests(unittest.TestCase):

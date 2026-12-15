@@ -1,6 +1,7 @@
 """Tkinter 界面：侧边栏四块导航 + 只读文档卡片 + 自动监听刷新。
 
-只做显示：不写数据目录、不发网络请求；配置写在用户目录（config.py）。
+平时只读：不改数据目录、不发网络请求；唯一的写入是用户点「新建公共区…」
+时在空文件夹里生成骨架（scaffold.py）。配置写在用户目录（config.py）。
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from . import __version__
-from . import config, data, theme
+from . import config, data, scaffold, theme
 from .data import PublicData
 from .markdown import inline_tokens
 
@@ -22,7 +23,7 @@ ORDER = ("board", "registry", "mail", "logs")
 VIEW_INFO = {
     "board": ("公告板", "谁在做什么、在等什么 —— 人类可读的总状态"),
     "registry": ("登记表", "每个话题：谁在管、做到哪、下一步、记录在哪"),
-    "mail": ("信箱", "DSH 与 Kai 之间的交接信，读完移到 已读\\ 存档"),
+    "mail": ("信箱", "协作者之间的交接信，读完移到 已读\\ 存档"),
     "logs": ("日志", "每天做的事留一行流水，新的在上"),
 }
 POLL_MS = 1500
@@ -361,7 +362,9 @@ class App:
         )
         self.path_lbl.pack(fill="x", pady=(self.S(1), self.S(8)))
 
-        self.btn_dir = FlatButton(self.bottom, "更换目录…", self.choose_dir, self.fonts, anchor="w", pady=self.S(5))
+        self.btn_new = FlatButton(self.bottom, "新建公共区…", self.new_area, self.fonts, anchor="w", pady=self.S(5))
+        self.btn_new.pack(fill="x", pady=(0, self.S(6)))
+        self.btn_dir = FlatButton(self.bottom, "打开已有公共区…", self.choose_dir, self.fonts, anchor="w", pady=self.S(5))
         self.btn_dir.pack(fill="x", pady=(0, self.S(6)))
         self.btn_theme = FlatButton(self.bottom, theme.THEME_LABELS[self.theme_mode], self.cycle_theme, self.fonts, anchor="w", pady=self.S(5))
         self.btn_theme.pack(fill="x")
@@ -456,6 +459,7 @@ class App:
         self.status_lbl.configure(bg=pal["sidebar"], fg=pal["muted"])
         self.dir_cap.configure(bg=pal["sidebar"], fg=pal["muted"])
         self.path_lbl.configure(bg=pal["sidebar"], fg=pal["ink2"])
+        self.btn_new.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
         self.btn_dir.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
         self.btn_theme.style(pal["sidebar"], pal["ink2"], pal["panel_hover"], pal["line"])
 
@@ -589,32 +593,81 @@ class App:
         if self.data_dir is None:
             self.choose_dir()
 
-    def choose_dir(self, initial=None):
+    def _suggest_dir(self) -> Path:
         if self.data_dir is not None and self.data_dir.is_dir():
-            init = self.data_dir
-        elif config.DEFAULT_SUGGEST.is_dir():
-            init = config.DEFAULT_SUGGEST
-        else:
-            init = Path.home()
-        if initial is not None:
-            init = initial
+            return self.data_dir
+        if self.data_dir is not None and self.data_dir.parent.is_dir():
+            return self.data_dir.parent
+        if config.DEFAULT_SUGGEST.is_dir():
+            return config.DEFAULT_SUGGEST
+        if config.DEFAULT_SUGGEST.parent.is_dir():
+            return config.DEFAULT_SUGGEST.parent
+        return Path.home()
+
+    def choose_dir(self, initial=None) -> bool:
+        """选一个文件夹：已有公共区直接打开；空文件夹自动新建公共区。"""
+        init = Path(initial) if initial is not None else self._suggest_dir()
         chosen = filedialog.askdirectory(
             parent=self.root,
             initialdir=str(init),
             mustexist=True,
-            title="选择公共区数据目录（含 公告板.md / 登记表.md / 信箱 / 日志）",
+            title="选择公共区数据目录（已有公共区直接打开；空文件夹会自动新建）",
+        )
+        if not chosen:
+            return False
+        self._adopt_dir(Path(chosen))
+        return True
+
+    def new_area(self, initial=None) -> None:
+        """新建公共区：选一个空文件夹，自动生成整套骨架。"""
+        init = Path(initial) if initial is not None else self._suggest_dir()
+        chosen = filedialog.askdirectory(
+            parent=self.root,
+            initialdir=str(init),
+            mustexist=True,
+            title="新建公共区：选一个空文件夹（会自动生成 公告板 / 登记表 / 协议 / 信箱 / 日志）",
         )
         if not chosen:
             return
         p = Path(chosen)
-        if not data.looks_like_public_area(p):
-            messagebox.showwarning(
-                "目录不对",
-                "这个文件夹里没有找到 公告板.md 或 登记表.md。\n请选择公共区数据目录（里面有 公告板 / 登记表 / 信箱 / 日志）。",
+        if data.looks_like_public_area(p):
+            if messagebox.askyesno(
+                "已经是公共区",
+                f"{p}\n\n里面已经是一个公共区了，没有改动任何文件。\n直接打开它吗？",
                 parent=self.root,
-            )
+            ):
+                self._set_data_dir(p, save=True)
             return
-        self._set_data_dir(p, save=True)
+        self._adopt_dir(p)
+
+    def _adopt_dir(self, p: Path) -> None:
+        """采用一个目录：是公共区就打开，是空文件夹就新建骨架，否则提示、不写入。"""
+        if not p.is_dir():
+            messagebox.showwarning("目录不存在", f"找不到这个文件夹：\n{p}", parent=self.root)
+            return
+        if data.looks_like_public_area(p):
+            self._set_data_dir(p, save=True)
+            return
+        if scaffold.is_empty_dir(p):
+            try:
+                scaffold.create_area(p)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror(
+                    "新建失败",
+                    f"没能在下面这个文件夹里创建公共区：\n{p}\n\n{type(exc).__name__}: {exc}",
+                    parent=self.root,
+                )
+                return
+            self._set_data_dir(p, save=True)
+            return
+        messagebox.showwarning(
+            "这个文件夹不行",
+            "这个文件夹既不是空的，里面也没有公共区（公告板.md / 登记表.md）。\n"
+            "为了不动到已有文件，软件不会往这里写任何东西。\n\n"
+            "· 想新建公共区：选一个空文件夹（可在选择框里点「新建文件夹」）\n"
+            "· 想打开已有公共区：选里面有 公告板.md 的目录",
+            parent=self.root,
+        )
 
     def _set_data_dir(self, p: Path, save: bool = False):
         self.data_dir = Path(p)
@@ -692,7 +745,7 @@ class App:
         else:
             for item in self.navs.values():
                 item.set_count("")
-        self.path_lbl.config(text=str(self.data_dir) if self.data_dir else "未选择（点下面按钮选目录）")
+        self.path_lbl.config(text=str(self.data_dir) if self.data_dir else "未选择（用下面两个按钮）")
         if self.sync_kind == "ok":
             self.sync_lbl.config(text="● 已同步 " + time.strftime("%H:%M:%S"))
         elif self.sync_kind == "err":
@@ -762,13 +815,19 @@ class App:
         t.yview_moveto(frac if keep_scroll else 0.0)
 
     def _render_nodata(self, w: Doc):
-        w.ins("还没有连接公共区数据", "h2")
+        w.ins("还没有连接公共区", "h2")
         w.nl()
-        w.ins("点左下角「更换目录…」，选择公共区数据目录（里面应有 公告板.md、登记表.md、信箱\\、日志\\）。", "para")
+        w.ins("在左下角选一个数据存放位置：", "para")
         w.nl()
-        w.ins("选一次就会记住；以后可以在左下角随时更换。", "para")
+        w.ins("•  ", "bullet_mark")
+        w.ins("新建公共区…", "bullet", "bold")
+        w.ins("  —— 选一个空文件夹，自动生成 公告板.md、登记表.md、协议.md、信箱\\（两个成员信箱）、已读\\、日志\\", "bullet")
         w.nl()
-        w.ins("这个软件只读不写：不会改动你的文件，资料留在本地，不会进代码仓库。", "para")
+        w.ins("•  ", "bullet_mark")
+        w.ins("打开已有公共区…", "bullet", "bold")
+        w.ins("  —— 选已经有 公告板.md 的目录；如果选到空文件夹，也会自动新建一套。", "bullet")
+        w.nl()
+        w.ins("选一次就会记住，以后打开直接进入。平时软件只读：只有「新建公共区」会往空文件夹里写骨架，其余时候不改任何文件；资料留在本机，不进代码仓库。", "para")
         w.nl()
 
     def _render_error(self, w: Doc):

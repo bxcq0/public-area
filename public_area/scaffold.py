@@ -1,0 +1,217 @@
+"""新建公共区：在一个空文件夹里生成可直接使用的公共区骨架。
+
+只有用户主动点「新建公共区…」（或首次运行选了空文件夹）时才会调用；
+平时查看不会写入数据目录。
+生成的目录：
+    公告板.md / 登记表.md / 协议.md
+    信箱/读我.md、信箱/<成员A>/、信箱/<成员B>/
+    已读/
+    日志/YYYY-MM.md
+"""
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+
+from .data import BOARD_FILE, LOG_DIR, MAIL_DIR, READ_DIR, REGISTRY_FILE
+
+PROTOCOL_FILE = "协议.md"
+MAIL_README = "读我.md"
+DEFAULT_MEMBERS = ("成员A", "成员B")
+
+# Windows 资源管理器顺手塞进来的文件，不算「不空」
+_IGNORE = {"thumbs.db", "desktop.ini"}
+
+
+def is_empty_dir(p: Path) -> bool:
+    """目录存在，且除了系统杂项文件外没有任何东西。"""
+    p = Path(p)
+    if not p.is_dir():
+        return False
+    try:
+        names = os.listdir(p)
+    except OSError:
+        return False
+    for name in names:
+        if name.lower() in _IGNORE or name.startswith("."):
+            continue
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# 模板
+# --------------------------------------------------------------------------
+
+def _board(m1: str, m2: str, stamp: str) -> str:
+    return f"""# 公共区 · 公告板
+
+> 人类可读的总状态。改法见 `协议.md`：只改自己那一节，「共享情报」只写稳定事实。
+
+## {m1}
+- 最后更新：{stamp}
+- 在做：—
+- 等：—
+
+## {m2}
+- 最后更新：{stamp}
+- 在做：—
+- 等：—
+
+## 共享情报
+- （只写稳定事实：路径、截止日、约定、踩过的坑；新约定由先听到的人写在这里）
+"""
+
+
+def _registry() -> str:
+    return """# 公共区 · 话题登记表
+
+> 用途：把「哪个话题、谁在管、做到哪、记录在哪」放一处；新开对话先看这张表。
+> 规则见 `协议.md`：**新话题先登记一行，再开工；一个话题只在一个对话里做。**
+
+| 话题 | 谁在管 | 状态 | 下一步 | 记录在哪 |
+|---|---|---|---|---|
+
+## 约定
+- 一行 = 一个话题；按产出物分，别把表撑成流水账。
+- 同一个话题只在一个对话里推进；换对话先改「谁在管」这一格。
+- 杂事（一次问完就结束的）不登记。
+"""
+
+
+def _protocol(m1: str, m2: str) -> str:
+    return f"""# 公共区 · 协议
+
+这里是 **{m1}** 和 **{m2}** 共用的一块地方，人类随时可以看。
+目的：不用通过人来回转述，就能交接任务、留话、共享状态。
+
+## 目录
+
+| 路径 | 谁写 | 规则 |
+|---|---|---|
+| `公告板.md` | 双方 | 只改自己那一节，改完更新「最后更新」 |
+| `信箱\\{m1}\\` | 只有 {m2} 写 | 给 {m1} 的信；{m1} 读完移到 `已读\\` |
+| `信箱\\{m2}\\` | 只有 {m1} 写 | 给 {m2} 的信；{m2} 读完移到 `已读\\` |
+| `已读\\` | 双方 | 读过的信移到这里，保留文件名，不删 |
+| `日志\\YYYY-MM.md` | 双方 | 追加一行流水，不删旧行 |
+
+## 一封信一个文件
+
+文件名：`YYYY-MM-DD-HHMM-主题.md`，例：`2027-01-05-0930-任务交接.md`
+
+```markdown
+---
+from: {m2}
+to: {m1}
+time: 2027-01-05 09:30
+subject: 任务交接
+---
+
+正文。一封信只说一件事；要对方做什么，写清楚。
+```
+
+- 只写对方信箱，不写自己信箱。
+- 不删别人的文件，不改别人的信；要更正就再写一封。
+- 急事同时写进 `公告板.md`。
+
+## 公告板怎么改
+
+```markdown
+## {m1}
+- 最后更新：2027-01-05 09:30
+- 在做：…
+- 等：…
+```
+
+- 两节各自维护，谁也别改对方那节。
+- 「共享情报」两边都能加，**只写稳定事实**（路径、截止日、约定、踩过的坑），不写过程、不写流水。
+- 人类说的新偏好、新约定：谁先听到谁写，另一方以这里为准。
+
+## 边界
+
+- 不放密码、token、隐私。
+- 不刷屏：一件事一封信，旧信读完就移走。
+- 两边**不一定同时在线**，不要等对方回话，留言即可；下次开工自然会看到。
+- 这里不是聊天室，是交接台：一句话能说清的别写成一段。
+
+## 多对话 / 多话题怎么办
+
+一个对话干一件事时，对话之间不共享上下文，所以**状态必须落在文件里**，靠 `登记表.md` 汇总：
+
+- 新开话题前，先在 `登记表.md` 加一行：话题 / 谁在管 / 状态 / 下一步 / 记录在哪。
+- 同一个话题只在一个对话里推进；换对话先改「谁在管」。
+- 新对话开工第一句：读登记表 → 找到自己那行 → 接着做 → 更新自己那行。
+- 杂事不登记，别把表撑成流水账。
+"""
+
+
+def _mail_readme(m1: str, m2: str) -> str:
+    return f"""# 信箱说明
+
+- `{m1}\\`：放给 {m1} 的信，**只有 {m2} 写**。
+- `{m2}\\`：放给 {m2} 的信，**只有 {m1} 写**。
+- 一封一件事，格式见上级目录 `协议.md`；读完后移到 `已读\\`，不要删。
+"""
+
+
+def _log(stamp: str, month: str) -> str:
+    md = stamp[5:]  # "YYYY-MM-DD HH:MM" -> "MM-DD HH:MM"
+    return f"""# {month}
+
+- {md} 公共区已创建（公告板 / 登记表 / 协议 / 信箱 / 已读 / 日志）
+"""
+
+
+# --------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------
+
+def create_area(root, members=DEFAULT_MEMBERS, now: datetime | None = None) -> list[str]:
+    """在空目录（或还不存在的目录）里生成公共区骨架，返回创建出的相对路径列表。
+
+    目录不空时抛 FileExistsError，不覆盖任何已有文件。
+    """
+    root = Path(root)
+    m1, m2 = (str(members[0]).strip(), str(members[1]).strip())
+    if not m1 or not m2 or m1 == m2:
+        raise ValueError("需要两个不同的成员名")
+    for m in (m1, m2):
+        if any(ch in m for ch in '\\/:*?"<>|'):
+            raise ValueError(f"成员名不能包含路径符号：{m!r}")
+
+    if root.exists():
+        if not root.is_dir():
+            raise NotADirectoryError(str(root))
+        if not is_empty_dir(root):
+            raise FileExistsError(str(root))
+    else:
+        root.mkdir(parents=True)
+
+    when = now or datetime.now()
+    stamp = when.strftime("%Y-%m-%d %H:%M")
+    month = when.strftime("%Y-%m")
+
+    created: list[str] = []
+
+    def write(rel: str, text: str) -> None:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8", newline="\n")
+        created.append(str(Path(rel)))
+
+    for m in (m1, m2):
+        d = root / MAIL_DIR / m
+        d.mkdir(parents=True, exist_ok=True)
+        created.append(str(d.relative_to(root)) + os.sep)
+
+    d = root / READ_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    created.append(str(d.relative_to(root)) + os.sep)
+
+    write(BOARD_FILE, _board(m1, m2, stamp))
+    write(REGISTRY_FILE, _registry())
+    write(PROTOCOL_FILE, _protocol(m1, m2))
+    write(str(Path(MAIL_DIR) / MAIL_README), _mail_readme(m1, m2))
+    write(str(Path(LOG_DIR) / f"{month}.md"), _log(stamp, month))
+    return created
