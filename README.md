@@ -6,10 +6,14 @@
 
 **代码与资料分离**：本仓库只有程序，没有任何数据内容。资料留在你选的本地数据目录里，不进仓库、不上传。
 
-- 版本：v0.4.0（2026-12-15）—— 名字取文件夹名；新增「设置」页；左侧栏目可改名、换位、新增、移除
+- 版本：v0.4.0（2026-12-15）—— 名字取文件夹名；新增「设置」页；左侧栏目可改名、换位、新增、移除；**可打包成单文件 exe**
 - 技术：Python 3 + Tkinter（标准库，零第三方依赖），Windows 11 验证
 
 ## 怎么用
+
+**不想装 Python**：直接用打包好的单文件 `dist\交接台.exe`（约 12 MB），双击就能运行，无需安装、无需其他文件；可以复制到任意位置/发给别人。首次启动会多等 1～3 秒（单文件自解压）。
+
+**装了 Python**（或想改代码）：
 
 1. 双击 `run.bat`（或命令行 `pyw -3 main.py`）。
 2. **第一次运行**会弹出选文件夹对话框，选一个数据存放位置：
@@ -56,7 +60,10 @@
 
 ```
 main.py               入口（GUI）
-run.bat               双击启动（pyw，无黑窗）
+run.bat               双击启动（pyw，无黑窗；需要本机有 Python）
+build_exe.bat         一键重新打包 exe
+交接台.spec            PyInstaller 打包配置（由上面脚本生成/使用）
+dist\交接台.exe        打包产物（单文件；生成物，不进 git）
 public_area/
   ui.py               Tkinter 界面：侧边栏、文档渲染、设置页、监听、主题
   layout.py           左侧栏目布局：内置四块 + 自定义文档页，改名/换位/清洗
@@ -68,6 +75,19 @@ public_area/
 tests/
   test_core.py        无界面自测（解析 + 数据 + 骨架 + 栏目布局 + 配置）
 ```
+
+## 打包成单文件 exe
+
+双击 `build_exe.bat`，或在命令行执行（与之前打包成功的命令一致）：
+
+```bat
+py -3 -m PyInstaller --noconfirm --clean --onefile --windowed --name "交接台" --distpath dist --workpath build main.py
+```
+
+- 需要 `pip install pyinstaller`（本机是 6.22.3）。
+- 产物在 `dist\交接台.exe`（约 12 MB），`--windowed` 不弹黑窗；`build\` 和 `dist\` 已在 `.gitignore`，**不进仓库**（代码仓库只放源码）。
+- exe 不依赖 Python，也不依赖项目里的任何文件；它只读配置 `%APPDATA%\PublicArea\config.json`（路径可临时用 `--data-dir` 覆盖）。
+- 窗口图标目前是 PyInstaller 默认图标，尚未替换。
 
 ## 命令行参数
 
