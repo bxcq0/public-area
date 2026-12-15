@@ -219,6 +219,22 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual([v["title"] for v in vs], ["公告板", "登记表", "信箱", "日志"])
         self.assertEqual([layout.view_key(v) for v in vs], ["board", "registry", "mail", "logs"])
 
+    def test_move_view_boundaries(self):
+        vs = layout.default_views()
+        keys = lambda views: [layout.view_key(v) for v in views]
+        # 把第 0 项拖到第 2 项之前（插入位置 2）→ 0 排到 1 后面
+        self.assertEqual(keys(layout.move_view(vs, 0, 2)), ["registry", "board", "mail", "logs"])
+        # 拖到最前 / 最后
+        self.assertEqual(keys(layout.move_view(vs, 3, 0)), ["logs", "board", "registry", "mail"])
+        self.assertEqual(keys(layout.move_view(vs, 0, 4)), ["registry", "mail", "logs", "board"])
+        # 拖回原处（紧挨自己前后）不改顺序
+        self.assertEqual(keys(layout.move_view(vs, 1, 1)), keys(vs))
+        self.assertEqual(keys(layout.move_view(vs, 1, 2)), keys(vs))
+        # 越界不炸；不改原列表
+        self.assertEqual(keys(layout.move_view(vs, 9, 0)), keys(vs))
+        self.assertEqual(keys(layout.move_view(vs, 0, 99)), ["registry", "mail", "logs", "board"])
+        self.assertEqual(keys(vs), ["board", "registry", "mail", "logs"])
+
     def test_normalize_keeps_order_rename_doc_and_fills_missing(self):
         raw = [
             {"kind": "doc", "title": "协议", "file": "协议.md"},

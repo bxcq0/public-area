@@ -71,6 +71,29 @@ def normalize_views(raw) -> list[dict]:
     return out
 
 
+def move_view(views: list[dict], src: int, target: int) -> list[dict]:
+    """把 views[src] 移到「插入位置 target」（0..len，表示插到原列表第 target 项之前）。
+
+    返回新列表，不改原列表；src 越界时原样返回。
+    """
+    out = [dict(v) for v in views]
+    if not (0 <= src < len(out)):
+        return out
+    if target < 0:
+        target = 0
+    if target > len(out):
+        target = len(out)
+    item = out.pop(src)
+    if target > src:
+        target -= 1
+    if target < 0:
+        target = 0
+    if target > len(out):
+        target = len(out)
+    out.insert(target, item)
+    return out
+
+
 def _dir_key(data_dir) -> str:
     return os.path.normcase(os.path.normpath(str(Path(data_dir).resolve())))
 

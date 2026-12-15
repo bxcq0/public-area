@@ -55,28 +55,38 @@ def board_class(title: str) -> str:
 # --------------------------------------------------------------------------
 
 class NavItem(tk.Frame):
-    def __init__(self, master, key: str, title: str, command, fonts: dict):
+    """侧边栏的一个栏目行：点击切换、拖动换位、双击原地改名。"""
+
+    def __init__(self, master, key: str, title: str, fonts: dict):
         super().__init__(master, cursor="hand2")
         self.key = key
-        self.command = command
+        self.title = title
+        self.fonts = fonts
         self.active = False
         self.hover = False
+        self.entry: tk.Entry | None = None
+        self.ent_var: tk.StringVar | None = None
+        self.on_edit_done = None
+        self._edit_done = False
         self._pal = None
 
         self.ind = tk.Frame(self, width=3)
         self.ind.pack(side="left", fill="y")
-        self.lbl = tk.Label(self, text=title, font=fonts["nav"], anchor="w", padx=12, pady=7)
+        shown = title if len(title) <= 10 else title[:9] + "…"
+        self.lbl = tk.Label(self, text=shown, font=fonts["nav"], anchor="w", padx=12, pady=7)
         self.lbl.pack(side="left", fill="x", expand=True)
         self.cnt = tk.Label(self, text="", font=fonts["small"], anchor="e", padx=12)
         self.cnt.pack(side="right")
 
         for w in (self, self.lbl, self.cnt, self.ind):
-            w.bind("<Button-1>", self._click)
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
 
-    def _click(self, _e):
-        self.command(self.key)
+    def bind_nav(self, on_press, on_motion, on_release):
+        for w in (self, self.lbl, self.cnt, self.ind):
+            w.bind("<ButtonPress-1>", lambda e: on_press(self.key, e))
+            w.bind("<B1-Motion>", lambda e: on_motion(self.key, e))
+            w.bind("<ButtonRelease-1>", lambda e: on_release(self.key, e))
 
     def _enter(self, _e):
         self.hover = True
@@ -97,6 +107,61 @@ class NavItem(tk.Frame):
         self.active = active
         self._paint()
 
+    def begin_edit(self, on_done):
+        """把标题换成输入框，回车 / 失焦确认，Esc 取消；on_done(text 或 None)。"""
+        if self.entry is not None:
+            self.entry.focus_set()
+            return
+        pal = self._pal
+        if pal is None:
+            return
+        self._edit_done = False
+        self.on_edit_done = on_done
+        self.lbl.pack_forget()
+        self.ent_var = tk.StringVar(value=self.title)
+        e = tk.Entry(
+            self,
+            textvariable=self.ent_var,
+            font=self.fonts["nav"],
+            bg=pal["panel_hover"],
+            fg=pal["ink"],
+            insertbackground=pal["ink"],
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=pal["accent"],
+            highlightcolor=pal["accent"],
+            selectbackground=pal["sel"],
+            selectforeground=pal["ink"],
+        )
+        e.pack(side="left", fill="x", expand=True, padx=(8, 6), ipady=4)
+        e.bind("<Enter>", self._enter)
+        e.bind("<Leave>", self._leave)
+        e.bind("<Return>", lambda ev: self.finish_edit())
+        e.bind("<Escape>", lambda ev: self.finish_edit(cancel=True))
+        e.bind("<FocusOut>", lambda ev: self.finish_edit())
+        self.entry = e
+        e.focus_set()
+        e.select_range(0, "end")
+        e.icursor("end")
+
+    def finish_edit(self, cancel: bool = False):
+        if self.entry is None or self._edit_done:
+            return
+        self._edit_done = True
+        ent, self.entry = self.entry, None
+        text = None if cancel else (self.ent_var.get() if self.ent_var is not None else "")
+        cb, self.on_edit_done = self.on_edit_done, None
+        try:
+            ent.destroy()
+        except tk.TclError:
+            pass
+        if self.winfo_exists():
+            self.lbl.pack(side="left", fill="x", expand=True)
+            self._paint()
+        if cb is not None:
+            cb(text)
+
     def _paint(self):
         pal = self._pal
         if pal is None:
@@ -111,6 +176,43 @@ class NavItem(tk.Frame):
         self.lbl.config(bg=bg, fg=fg)
         self.cnt.config(bg=bg, fg=cnt)
         self.ind.config(bg=ind)
+
+
+class AddNavItem(tk.Frame):
+    """侧边栏末尾的「＋ 新增栏目」行。"""
+
+    def __init__(self, master, command, fonts: dict):
+        super().__init__(master, cursor="hand2")
+        self.command = command
+        self.hover = False
+        self._pal = None
+        self.lbl = tk.Label(self, text="＋  新增栏目", font=fonts["sub"], anchor="w", padx=12, pady=7)
+        self.lbl.pack(fill="x")
+        for w in (self, self.lbl):
+            w.bind("<Button-1>", lambda e: self.command())
+            w.bind("<Enter>", self._enter)
+            w.bind("<Leave>", self._leave)
+
+    def _enter(self, _e):
+        self.hover = True
+        self._paint()
+
+    def _leave(self, _e):
+        self.hover = False
+        self._paint()
+
+    def style(self, pal: dict):
+        self._pal = pal
+        self._paint()
+
+    def _paint(self):
+        pal = self._pal
+        if pal is None:
+            return
+        bg = pal["panel_hover"] if self.hover else pal["sidebar"]
+        fg = pal["ink"] if self.hover else pal["muted"]
+        self.config(bg=bg)
+        self.lbl.config(bg=bg, fg=fg)
 
 
 class FlatButton(tk.Label):
@@ -253,6 +355,21 @@ class App:
         self.known_letters: set[str] = set()
         self.link_n = 0
         self.letter_n = 0
+
+        # 侧边栏交互状态：拖动换位 / 双击改名 / 末尾 ＋ 新增
+        self.add_item: AddNavItem | None = None
+        self._press_key: str | None = None
+        self._press_xy = (0, 0)
+        self._drag_key: str | None = None
+        self._drag_orig = -1
+        self._drag_to = -1
+        self._drop_ind: tk.Frame | None = None
+        self._last_click: tuple[str, float] = ("", 0.0)
+        self._rename_item: NavItem | None = None
+        self._add_editing = False
+        self._add_box: tk.Frame | None = None
+        self._add_entry: tk.Entry | None = None
+        self._add_msg: tk.Label | None = None
 
         self._build()
         self._style()
@@ -440,6 +557,8 @@ class App:
         self.nav_frame.configure(bg=pal["sidebar"])
         for item in self.navs.values():
             item.style(pal)
+        if self.add_item is not None:
+            self.add_item.style(pal)
 
         self.bottom.configure(bg=pal["sidebar"])
         self.status_dot.master.configure(bg=pal["sidebar"])
@@ -589,14 +708,254 @@ class App:
         for ch in self.nav_frame.winfo_children():
             ch.destroy()
         self.navs = {}
+        self.add_item = None
+        self._add_editing = False
+        self._add_box = self._add_entry = self._add_msg = None
+        self._drop_ind = None
+        self._rename_item = None
         for v in self.views:
             key = layout.view_key(v)
-            title = v["title"]
-            shown = title if len(title) <= 10 else title[:9] + "…"
-            item = NavItem(self.nav_frame, key, shown, self.show_view, self.fonts)
+            item = NavItem(self.nav_frame, key, v["title"], self.fonts)
             item.pack(fill="x", pady=self.S(1))
+            item.bind_nav(self._nav_press, self._nav_motion, self._nav_release)
             item.style(self.pal)
             self.navs[key] = item
+        self.add_item = AddNavItem(self.nav_frame, self._begin_add, self.fonts)
+        self.add_item.pack(fill="x", pady=(self.S(2), 0))
+        self.add_item.style(self.pal)
+
+    # ---------------- 侧边栏：点击 / 拖动换位 / 双击改名 / ＋ 新增 ----------------
+
+    def _finish_active_rename(self):
+        item = self._rename_item
+        if item is not None and item.entry is not None:
+            item.finish_edit()
+
+    def _nav_press(self, key: str, e):
+        self._cancel_add()
+        if self._rename_item is not None:
+            self._finish_active_rename()
+        self._press_key = key
+        self._press_xy = (e.x_root, e.y_root)
+        self._drag_key = None
+        self._drag_orig = next((i for i, v in enumerate(self.views) if layout.view_key(v) == key), -1)
+        self._drag_to = -1
+
+    def _nav_motion(self, key: str, e):
+        if self._press_key != key:
+            return
+        if self._drag_key is None:
+            dx = abs(e.x_root - self._press_xy[0])
+            dy = abs(e.y_root - self._press_xy[1])
+            if dx < self.S(5) and dy < self.S(5):
+                return
+            if self._drag_orig < 0:
+                return
+            self._drag_key = key
+            item = self.navs.get(key)
+            if item is not None:
+                item.config(cursor="fleur")
+                item.lbl.config(cursor="fleur")
+        self._drag_to = self._drop_index(e.y_root)
+        self._paint_drop_indicator(self._drag_to)
+
+    def _nav_release(self, key: str, e):
+        if self._press_key != key:
+            return
+        self._press_key = None
+        if self._drag_key == key:
+            src, to = self._drag_orig, self._drag_to
+            self._clear_drag()
+            self._last_click = ("", 0.0)
+            self._drop_view(src, to)
+            return
+        self._clear_drag()
+        now = time.monotonic()
+        lk, lt = self._last_click
+        if lk == key and now - lt < 0.5:
+            self._last_click = ("", 0.0)
+            self._begin_rename(key)
+        else:
+            self._last_click = (key, now)
+            self.show_view(key)
+
+    def _drop_index(self, y_root: float) -> int:
+        items = list(self.navs.values())
+        for i, it in enumerate(items):
+            try:
+                mid = it.winfo_rooty() + it.winfo_height() / 2
+            except tk.TclError:
+                continue
+            if y_root < mid:
+                return i
+        return len(items)
+
+    def _paint_drop_indicator(self, idx: int):
+        items = list(self.navs.values())
+        if not items:
+            return
+        h = self.S(2)
+        if self._drop_ind is None or not self._drop_ind.winfo_exists():
+            self._drop_ind = tk.Frame(self.nav_frame, bg=self.pal["accent"], height=h, bd=0)
+        ind = self._drop_ind
+        top = self.nav_frame.winfo_rooty()
+        if idx < len(items):
+            y = items[idx].winfo_rooty() - top - self.S(2)
+        else:
+            last = items[-1]
+            y = last.winfo_rooty() - top + last.winfo_height() + self.S(1)
+        ind.place(x=0, y=max(0, y), relwidth=1, height=h)
+        ind.lift()
+
+    def _clear_drag(self):
+        k = self._drag_key
+        self._drag_key = None
+        self._drag_orig = -1
+        self._drag_to = -1
+        if self._drop_ind is not None:
+            try:
+                self._drop_ind.place_forget()
+            except tk.TclError:
+                pass
+        if k:
+            item = self.navs.get(k)
+            if item is not None:
+                try:
+                    item.config(cursor="hand2")
+                    item.lbl.config(cursor="hand2")
+                except tk.TclError:
+                    pass
+
+    def _drop_view(self, src: int, target: int):
+        if not (0 <= src < len(self.views)) or target < 0:
+            return
+        new = layout.move_view(self.views, src, target)
+        if [layout.view_key(v) for v in new] == [layout.view_key(v) for v in self.views]:
+            return
+        self.views = new
+        self._apply_views(refresh=True)
+
+    def _begin_rename(self, key: str):
+        self._cancel_add()
+        self._finish_active_rename()
+        item = self.navs.get(key)
+        if item is None:
+            return
+        self._rename_item = item
+        item.begin_edit(lambda text: self._rename_done(key, text))
+
+    def _rename_done(self, key: str, text):
+        self._rename_item = None
+        if text is None:
+            return
+        t = text.strip()
+        if not t:
+            return
+        v = self._view_by_key(key)
+        if v is None or t == v["title"]:
+            return
+        v["title"] = t
+        self._apply_views(refresh=True)
+
+    def _begin_add(self):
+        if self.data_dir is None:
+            messagebox.showinfo("新增栏目", "先打开一个数据目录，再新增栏目。", parent=self.root)
+            return
+        if self._add_editing:
+            if self._add_entry is not None:
+                self._add_entry.focus_set()
+            return
+        self._finish_active_rename()
+        self._cancel_add()
+        add = self.add_item
+        if add is None or not add.winfo_exists():
+            return
+        pal, f, S = self.pal, self.fonts, self.S
+        self._add_editing = True
+        add.pack_forget()
+        box = tk.Frame(self.nav_frame, bg=pal["sidebar"])
+        box.pack(fill="x", pady=(S(2), 0))
+        ent = tk.Entry(
+            box,
+            font=f["sub"],
+            bg=pal["panel_hover"],
+            fg=pal["ink"],
+            insertbackground=pal["ink"],
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=pal["accent"],
+            highlightcolor=pal["accent"],
+            selectbackground=pal["sel"],
+            selectforeground=pal["ink"],
+        )
+        ent.pack(fill="x", ipady=S(4))
+        msg = tk.Label(box, text="", font=f["small"], fg=pal["err"], bg=pal["sidebar"], anchor="w", justify="left", wraplength=S(196))
+        hint = tk.Label(
+            box,
+            text="回车确认 · Esc 取消\n新名字会新建 名字.md",
+            font=f["small"],
+            fg=pal["muted"],
+            bg=pal["sidebar"],
+            anchor="w",
+            justify="left",
+            wraplength=S(196),
+        )
+        hint.pack(fill="x", pady=(S(3), 0))
+        self._add_box, self._add_entry, self._add_msg = box, ent, msg
+        ent.bind("<Return>", lambda ev: self._commit_add())
+        ent.bind("<Escape>", lambda ev: self._cancel_add())
+        ent.bind("<FocusOut>", lambda ev: self._on_add_focus_out())
+        ent.focus_set()
+
+    def _on_add_focus_out(self):
+        if not self._add_editing or self._add_entry is None:
+            return
+        if not self._add_entry.get().strip():
+            self._cancel_add()
+
+    def _show_add_error(self, msg: str):
+        if self._add_msg is None or self._add_entry is None:
+            return
+        self._add_msg.config(text=msg)
+        if not self._add_msg.winfo_ismapped():
+            self._add_msg.pack(fill="x", pady=(self.S(3), 0), after=self._add_entry)
+        self._add_entry.focus_set()
+
+    def _commit_add(self):
+        if not self._add_editing or self._add_entry is None:
+            return
+        raw = self._add_entry.get().strip()
+        if not raw:
+            self._cancel_add()
+            return
+        view, err = self._make_doc_view(raw)
+        if view is None:
+            self._show_add_error(err)
+            return
+        self._add_editing = False
+        key = layout.view_key(view)
+        self.views.append(view)
+        self.current = key
+        self._leave_settings()
+        self._apply_views(refresh=False)
+
+    def _cancel_add(self):
+        if not self._add_editing:
+            return
+        self._add_editing = False
+        box, self._add_box, self._add_entry, self._add_msg = self._add_box, None, None, None
+        if box is not None:
+            try:
+                box.destroy()
+            except tk.TclError:
+                pass
+        add = self.add_item
+        try:
+            if add is not None and add.winfo_exists() and not add.winfo_ismapped():
+                add.pack(fill="x", pady=(self.S(2), 0))
+        except tk.TclError:
+            pass
 
     def _show_view_meta(self):
         if self.settings_open:
@@ -644,6 +1003,8 @@ class App:
     def open_settings(self):
         if self.settings_open:
             return
+        self._cancel_add()
+        self._finish_active_rename()
         self.settings_open = True
         if self.settings_frame is None:
             self.settings_frame = tk.Frame(self.holder, highlightthickness=1, bd=0)
@@ -704,7 +1065,7 @@ class App:
         if self.data_dir is None:
             tk.Label(wrap, text="先在上面新建或打开一个数据目录，再设置栏目（改名、换位、新增文档页）。", font=f["body"], fg=pal["ink2"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x", pady=(S(4), 0))
         else:
-            tk.Label(wrap, text="点文字直接改名（回车或点别处保存）；↑ ↓ 换位；文档栏目可移除。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(0, S(6)))
+            tk.Label(wrap, text="侧边栏里也能直接操作：拖动换位、双击改名、点末尾「＋ 新增栏目」；这里可以 ↑ ↓ 换位、移除文档栏目。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(0, S(6)))
             rows_box = tk.Frame(wrap, bg=pal["panel"])
             rows_box.pack(fill="x")
             for i, v in enumerate(self.views):
@@ -834,37 +1195,41 @@ class App:
             return []
         return [n for n in names if n.lower() not in used and n.lower() not in skip]
 
-    def _add_doc_view(self):
-        if self.data_dir is None or self._add_var is None:
-            return
-        raw = self._add_var.get().strip()
+    def _make_doc_view(self, raw: str) -> tuple[dict | None, str]:
+        """校验并（必要时）新建文档，返回 (栏目 dict, "") 或 (None, 错误提示)。"""
+        if self.data_dir is None:
+            return None, "还没有打开数据目录。"
+        raw = (raw or "").strip()
         if not raw:
-            messagebox.showinfo("添加栏目", "先填文档文件名，例如：备忘.md", parent=self.root)
-            return
+            return None, "先填文档文件名，例如：备忘.md"
         name = raw
         if any(ch in name for ch in '/\\:*?"<>|') or ".." in name:
-            messagebox.showwarning("文件名不行", "只填数据目录下的文件名，不要带路径或符号。例如：备忘.md", parent=self.root)
-            return
+            return None, "只填数据目录下的文件名，不要带路径或符号。例如：备忘.md"
         if not name.lower().endswith(".md"):
             name += ".md"
         if name.lower() in (data.BOARD_FILE.lower(), data.REGISTRY_FILE.lower()):
-            messagebox.showinfo("添加栏目", f"{name} 已经有专门的栏目了，换一个文件名吧。", parent=self.root)
-            return
+            return None, f"{name} 已经有专门的栏目了，换一个文件名吧。"
         if any(v.get("kind") == "doc" and v["file"].lower() == name.lower() for v in self.views):
-            messagebox.showinfo("添加栏目", f"「{name}」已经在左侧栏目里了。", parent=self.root)
-            return
+            return None, f"「{name}」已经在左侧栏目里了。"
         stem = name[:-3]
         p = self.data_dir / name
         if p.exists() and not p.is_file():
-            messagebox.showwarning("文件名不行", f"数据目录里有个同名文件夹「{name}」，换一个文件名吧。", parent=self.root)
-            return
+            return None, f"数据目录里有个同名文件夹「{name}」，换一个文件名吧。"
         if not p.exists():
             try:
                 p.write_text(f"# {stem}\n\n", encoding="utf-8", newline="\n")
             except OSError as exc:
-                messagebox.showerror("新建文档失败", f"没能在数据目录里新建 {name}：\n{type(exc).__name__}: {exc}", parent=self.root)
-                return
-        self.views.append({"kind": "doc", "title": stem, "file": name})
+                return None, f"没能在数据目录里新建 {name}：\n{type(exc).__name__}: {exc}"
+        return {"kind": "doc", "title": stem, "file": name}, ""
+
+    def _add_doc_view(self):
+        if self.data_dir is None or self._add_var is None:
+            return
+        view, err = self._make_doc_view(self._add_var.get())
+        if view is None:
+            messagebox.showwarning("添加栏目", err, parent=self.root)
+            return
+        self.views.append(view)
         self._apply_views(refresh=True)
 
     def _move_view(self, index: int, delta: int):
@@ -891,6 +1256,7 @@ class App:
             return
         if not self.settings_open and key == self.current:
             return
+        self._cancel_add()
         self.current = key
         self._leave_settings()
         self._show_view_meta()
