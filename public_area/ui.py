@@ -335,9 +335,9 @@ class App:
         self.views: list[dict] = layout.default_views()
         self.settings_open = False
         self.settings_frame: tk.Frame | None = None
-        self._add_var: tk.StringVar | None = None
         self.open_letters: set[str] = set()
         self.known_letters: set[str] = set()
+        self._repaint_job = None
         self.link_n = 0
         self.letter_n = 0
 
@@ -517,7 +517,7 @@ class App:
             self.vstyle.theme_use("clam")
         except tk.TclError:
             pass
-        self.vbar = ttk.Scrollbar(self.card, orient="vertical", command=self.text.yview, style="Area.Vertical.TScrollbar")
+        self.vbar = ttk.Scrollbar(self.card, orient="vertical", command=self._scroll_text, style="Area.Vertical.TScrollbar")
         self.vbar.grid(row=0, column=1, sticky="ns")
         self.text.configure(yscrollcommand=self.vbar.set)
 
@@ -530,6 +530,48 @@ class App:
         self.root.bind("<F5>", lambda e: self.manual_refresh())
         self.root.bind("<Control-r>", lambda e: self.manual_refresh())
         self.root.bind("<Control-R>", lambda e: self.manual_refresh())
+
+    def _scroll_text(self, *args):
+        self.text.yview(*args)
+        self._repaint_soon()
+
+    def _repaint_soon(self):
+        """16ms 后强迫整窗重画一次（合并同一次滚动的多次调用）。"""
+        if self._repaint_job is not None:
+            return
+        try:
+            self._repaint_job = self.root.after(16, self._repaint_text)
+        except tk.TclError:
+            self._repaint_job = None
+
+    def _repaint_text(self):
+        self._repaint_job = None
+        try:
+            self.root.update_idletasks()
+        except tk.TclError:
+            return
+        if sys.platform != "win32":
+            return
+        # Tk 的 Text 在 Windows 高 DPI + 深色下，快速滚动/换页偶尔会留一条没重绘的黑条；
+        # 用 DWM/GDI 把整个窗口连同子控件作废并立刻重画，清掉残影。
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            user32.GetParent.restype = ctypes.c_void_p
+            user32.GetParent.argtypes = [ctypes.c_void_p]
+            user32.RedrawWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+            user32.RedrawWindow.restype = ctypes.c_int
+            hwnd = self.root.winfo_id()
+            target = user32.GetParent(hwnd) or hwnd
+            user32.RedrawWindow(
+                target,
+                None,
+                None,
+                0x0001 | 0x0080 | 0x0100 | 0x0400,  # INVALIDATE | ALLCHILDREN | UPDATENOW | FRAME
+            )
+        except Exception:
+            pass
 
     def _on_wheel(self, e):
         if self.settings_open:
@@ -544,6 +586,7 @@ class App:
             return
         try:
             self.text.yview_scroll(int(-e.delta / 120), "units")
+            self._repaint_soon()
         except tk.TclError:
             pass
 
@@ -587,6 +630,8 @@ class App:
             fg=pal["ink2"],
             selectbackground=pal["sel"],
             selectforeground=pal["ink"],
+            inactiveselectbackground=pal["sel"],
+            selectborderwidth=0,
             insertwidth=0,
         )
         self.vstyle.configure(
@@ -693,6 +738,9 @@ class App:
             T(f"dot_ag{i}", font=f["body"], foreground=fg)
             # 公告板小节标题：名字本身也用 agent 的颜色，字号最大
             T(f"bh_ag{i}", font=f["board_sec"], foreground=fg, spacing1=S(26), spacing3=S(2))
+            # 日志里的发言人：只给名字上色（不加底色块，免得在紧凑日志行里像黑框）
+            T(f"who_ag{i}", font=f["small_bold"], foreground=fg)
+        T("who_other", font=f["small_bold"], foreground=pal["other"])
         T("bh_warn", font=f["board_sec"], foreground=pal["warn"], spacing1=S(26), spacing3=S(2))
         T("bh_plain", font=f["board_sec"], foreground=pal["ink"], spacing1=S(26), spacing3=S(2))
         T("board_meta", font=f["small"], foreground=pal["muted"], spacing1=S(2), spacing3=S(9), lmargin1=S(19), lmargin2=S(19))
@@ -1098,7 +1146,7 @@ class App:
     def _show_view_meta(self):
         if self.settings_open:
             self.title_lbl.config(text="设置")
-            self.sub_lbl.config(text="数据目录 · 左侧栏目 · 外观")
+            self.sub_lbl.config(text="数据目录 · Agent 配色 · 外观")
         else:
             v = self._view_by_key(self.current) or (self.views[0] if self.views else None)
             if v is None:
@@ -1181,7 +1229,6 @@ class App:
         sf.configure(bg=pal["panel"], highlightbackground=pal["line"], highlightcolor=pal["line"])
         for ch in sf.winfo_children():
             ch.destroy()
-        self._add_var = None
 
         # 底栏固定在最下面（不随内容滚走）
         foot = tk.Frame(sf, bg=pal["panel"])
@@ -1246,20 +1293,6 @@ class App:
         tk.Label(wrap, text=path_text, font=f["bold"], fg=pal["ink"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x")
         tk.Label(wrap, text=hint, font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x", pady=(S(2), 0))
 
-        # ---- 左侧栏目 ----
-        row = section("左侧栏目")
-        if self.data_dir is not None:
-            self._mk_btn(row, "恢复默认", self._reset_views, padx=10, pady=3).pack(side="right")
-        if self.data_dir is None:
-            tk.Label(wrap, text="先在上面新建或打开一个数据目录，再设置栏目（改名、换位、新增文档页）。", font=f["body"], fg=pal["ink2"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760)).pack(fill="x", pady=(S(4), 0))
-        else:
-            tk.Label(wrap, text="侧边栏里也能直接操作：拖动换位、双击改名、点末尾「＋ 新增栏目」；这里可以 ↑ ↓ 换位、移除文档栏目。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(0, S(6)))
-            rows_box = tk.Frame(wrap, bg=pal["panel"])
-            rows_box.pack(fill="x")
-            for i, v in enumerate(self.views):
-                self._settings_row(rows_box, i, v)
-            self._settings_add_form(wrap)
-
         # ---- Agent 配色 ----
         row = section("Agent 配色")
         self._mk_btn(row, "＋ 新增 Agent", self._add_agent, padx=10, pady=3).pack(side="right")
@@ -1292,45 +1325,6 @@ class App:
                 cv.yview_moveto(frac)
         except tk.TclError:
             pass
-
-    def _settings_row(self, parent, i: int, view: dict):
-        pal, f, S = self.pal, self.fonts, self.S
-        row = tk.Frame(parent, bg=pal["panel"])
-        row.pack(fill="x", pady=S(2))
-        self._mk_btn(row, "↑", lambda: self._move_view(i, -1), padx=8, pady=2).pack(side="left")
-        self._mk_btn(row, "↓", lambda: self._move_view(i, 1), padx=8, pady=2).pack(side="left", padx=(S(4), S(10)))
-
-        default = view["file"][:-3] if view["kind"] == "doc" else layout.DEFAULT_TITLES.get(view["kind"], view["title"])
-        var = tk.StringVar(value=view["title"])
-        ent = tk.Entry(
-            row,
-            textvariable=var,
-            font=f["sub_bold"],
-            bg=pal["panel_hover"],
-            fg=pal["ink"],
-            insertbackground=pal["ink"],
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=pal["line"],
-            highlightcolor=pal["accent"],
-            width=22,
-        )
-        ent.pack(side="left", ipady=S(3))
-
-        def commit(_e=None, v=view, vv=var, dflt=default):
-            t = vv.get().strip() or dflt
-            if vv.get() != t:
-                vv.set(t)
-            if t != v["title"]:
-                v["title"] = t
-                self._apply_views(refresh=False)
-
-        ent.bind("<Return>", commit)
-        ent.bind("<FocusOut>", commit)
-
-        if view["kind"] == "doc":
-            self._mk_btn(row, "移除", lambda: self._remove_view(i), padx=10, pady=2).pack(side="right")
-            tk.Label(row, text=view["file"], font=f["small"], fg=pal["muted"], bg=pal["panel"]).pack(side="left", padx=(S(10), 0))
 
     def _agent_row(self, parent, i: int, ag: dict):
         pal, f, S = self.pal, self.fonts, self.S
@@ -1371,66 +1365,6 @@ class App:
         if len(self.agents) > 1:
             self._mk_btn(row, "移除", lambda idx=i: self._remove_agent(idx), padx=10, pady=2).pack(side="right")
 
-    def _settings_add_form(self, parent):
-        pal, f, S = self.pal, self.fonts, self.S
-        box = tk.Frame(parent, bg=pal["panel"])
-        box.pack(fill="x", pady=(S(14), 0))
-        tk.Label(box, text="添加栏目", font=f["sub_bold"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x")
-        line = tk.Frame(box, bg=pal["panel"])
-        line.pack(fill="x", pady=(S(6), 0))
-        var = tk.StringVar(value="")
-        self._add_var = var
-        ent = tk.Entry(
-            line,
-            textvariable=var,
-            font=f["sub"],
-            bg=pal["panel_hover"],
-            fg=pal["ink"],
-            insertbackground=pal["ink"],
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=pal["line"],
-            highlightcolor=pal["accent"],
-            width=24,
-        )
-        ent.pack(side="left", ipady=S(4))
-        ent.bind("<Return>", lambda e: self._add_doc_view())
-        self._mk_btn(line, "添加", self._add_doc_view, primary=True, padx=14, pady=4).pack(side="left", padx=(S(8), 0))
-
-        avail = self._available_docs()
-        if avail:
-            chips = tk.Frame(box, bg=pal["panel"])
-            chips.pack(fill="x", pady=(S(8), 0))
-            tk.Label(chips, text="已有文档：", font=f["small"], fg=pal["muted"], bg=pal["panel"]).pack(side="left")
-            for name in avail:
-                chip = FlatButton(chips, name, lambda n=name: self._fill_add_var(n), self.fonts, padx=S(8), pady=S(2))
-                chip.style(pal["panel_hover"], pal["ink2"], pal["line"], pal["line"])
-                chip.pack(side="left", padx=(S(6), 0))
-
-        tk.Label(
-            box,
-            text="填已有文件名直接加为栏目；填新文件名会在数据目录里新建 名字.md（只此一次，其它时候只读）。",
-            font=f["small"],
-            fg=pal["muted"],
-            bg=pal["panel"],
-            anchor="w",
-        ).pack(fill="x", pady=(S(5), 0))
-
-    def _fill_add_var(self, name: str):
-        if self._add_var is not None:
-            self._add_var.set(name)
-
-    def _available_docs(self) -> list[str]:
-        if self.data_dir is None or not self.data_dir.is_dir():
-            return []
-        used = {v["file"].lower() for v in self.views if v.get("kind") == "doc" and v.get("file")}
-        skip = {x.lower() for x in (data.BOARD_FILE, data.REGISTRY_FILE)}
-        try:
-            names = sorted(p.name for p in self.data_dir.glob("*.md") if p.is_file())
-        except OSError:
-            return []
-        return [n for n in names if n.lower() not in used and n.lower() not in skip]
-
     def _make_doc_view(self, raw: str) -> tuple[dict | None, str]:
         """校验并（必要时）新建文档，返回 (栏目 dict, "") 或 (None, 错误提示)。"""
         if self.data_dir is None:
@@ -1457,33 +1391,6 @@ class App:
             except OSError as exc:
                 return None, f"没能在数据目录里新建 {name}：\n{type(exc).__name__}: {exc}"
         return {"kind": "doc", "title": stem, "file": name}, ""
-
-    def _add_doc_view(self):
-        if self.data_dir is None or self._add_var is None:
-            return
-        view, err = self._make_doc_view(self._add_var.get())
-        if view is None:
-            messagebox.showwarning("添加栏目", err, parent=self.root)
-            return
-        self.views.append(view)
-        self._apply_views(refresh=True)
-
-    def _move_view(self, index: int, delta: int):
-        j = index + delta
-        if not (0 <= index < len(self.views) and 0 <= j < len(self.views)):
-            return
-        self.views[index], self.views[j] = self.views[j], self.views[index]
-        self._apply_views(refresh=True)
-
-    def _remove_view(self, index: int):
-        if not (0 <= index < len(self.views)) or self.views[index]["kind"] != "doc":
-            return
-        del self.views[index]
-        self._apply_views(refresh=True)
-
-    def _reset_views(self):
-        self.views = layout.default_views()
-        self._apply_views(refresh=True)
 
     # ---------------- 数据与刷新 ----------------
 
@@ -2190,6 +2097,7 @@ class App:
             frac = 0.0
         t.config(state="normal")
         t.delete("1.0", "end")
+        t.tag_remove("sel", "1.0", "end")
         self.link_n = 0
         self.letter_n = 0
         w = Doc(self, t)
@@ -2213,6 +2121,7 @@ class App:
 
         t.config(state="disabled")
         t.yview_moveto(frac if keep_scroll else 0.0)
+        self._repaint_soon()
 
     def _render_nodata(self, w: Doc):
         w.ins("还没有选择数据目录", "h2")
@@ -2395,7 +2304,8 @@ class App:
                 w.ins(e.time, "log_time")
                 if e.who:
                     w.ins("  ")
-                    w.ins(" " + e.who + " ", self._badge(e.who))
+                    wi = self._agent_idx(e.who)
+                    w.ins(" " + e.who + " ", f"who_ag{wi}" if wi >= 0 else "who_other")
                 w.ins("  ")
                 w.inline(e.text, ("log_text",))
                 w.nl()
