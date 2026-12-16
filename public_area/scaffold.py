@@ -163,14 +163,90 @@ def _log(stamp: str, month: str) -> str:
 """
 
 
+# ---- 示例模板（新建时可选）：带 2 条示例话题 + 1 封示例信 + 示例日志 ----
+
+def _board_template(name: str, m1: str, m2: str, stamp: str) -> str:
+    return f"""# {name} · 公告板
+
+> 人类可读的总状态。改法见 `协议.md`：只改自己那一节，「共享情报」只写稳定事实。
+> 这是示例模板：下面内容都可以改；示例话题、示例信看完也能删。
+
+## {m1}
+- 最后更新：{stamp}
+- 在做：公共区维护（公告板 / 登记表 / 日志）
+- 等：{m2} 读示例信
+
+## {m2}
+- 最后更新：{stamp}
+- 在做：示例话题（熟悉交接台）
+- 等：—
+
+## 共享情报
+- （示例）资料都在本机这个文件夹里；软件平时只读，改完文件保存后界面会自动刷新。
+- （示例）示例内容随时可删：删掉 `登记表.md` 里的示例行、信箱里的示例信即可。
+"""
+
+
+def _registry_template(name: str, m1: str, m2: str) -> str:
+    return f"""# {name} · 话题登记表
+
+> 用途：把「哪个话题、谁在管、做到哪、记录在哪」放一处；新开对话先看这张表。
+> 规则见 `协议.md`：**新话题先登记一行，再开工；一个话题只在一个对话里做。**
+
+| 话题 | 谁在管 | 状态 | 下一步 | 记录在哪 |
+|---|---|---|---|---|
+| 公共区维护（公告板 / 登记表 / 日志） | {m1} | 正常 | 有变化就更新 | `公告板.md`、`登记表.md` |
+| 示例话题（熟悉交接台） | {m2} | 刚开始 | 读示例信，试着回一封 | `协议.md` |
+
+## 约定
+- 一行 = 一个话题；按产出物分，别把表撑成流水账。
+- 同一个话题只在一个对话里推进；换对话先改「谁在管」这一格。
+- 杂事（一次问完就结束的）不登记。
+- （示例）上面两行是模板自带的，删掉也不影响使用。
+"""
+
+
+def _letter_template(stamp: str, m1: str, m2: str) -> str:
+    return f"""---
+from: {m1}
+to: {m2}
+time: {stamp}
+subject: 示例话题 交接
+---
+
+这是一封模板自带的**示例信**，把「示例话题」交给 {m2}（{m1} 负责公共区维护）。读完可以删掉本文件。
+
+- 要对方做什么：读完把本信移到 `已读\\`，再到 `登记表.md` 的「示例话题」那行改状态
+- 回信写到：`信箱\\{m1}\\`
+"""
+
+
+def _log_template(stamp: str, month: str, m1: str, m2: str) -> str:
+    md = stamp[5:]
+    return f"""# {month}
+
+- {md} 初始化完成（已创建 公告板 / 登记表 / 协议 / 信箱 / 已读 / 日志）
+- {md} {m1}：用示例模板建好公共区（2 条示例话题、1 封示例信）
+- {md} {m2}：读完示例信，试着改登记表
+"""
+
+
 # --------------------------------------------------------------------------
 # 入口
 # --------------------------------------------------------------------------
 
-def create_area(root, members=DEFAULT_MEMBERS, now: datetime | None = None, name: str | None = None) -> list[str]:
+def create_area(
+    root,
+    members=DEFAULT_MEMBERS,
+    now: datetime | None = None,
+    name: str | None = None,
+    template: bool = False,
+) -> list[str]:
     """在空目录（或还不存在的目录）里生成文档骨架，返回创建出的相对路径列表。
 
     name 是这套资料的名字（默认取文件夹名），写进 公告板/登记表/协议 的大标题。
+    template=True 时额外写入示例内容（2 条示例话题、1 封示例信、示例日志），
+    打开就能看到配色与关系图谱；空白骨架（默认）只有占位。
     目录不空时抛 FileExistsError，不覆盖任何已有文件。
     """
     root = Path(root)
@@ -210,6 +286,16 @@ def create_area(root, members=DEFAULT_MEMBERS, now: datetime | None = None, name
     d = root / READ_DIR
     d.mkdir(parents=True, exist_ok=True)
     created.append(str(d.relative_to(root)) + os.sep)
+
+    if template:
+        write(BOARD_FILE, _board_template(area_name, m1, m2, stamp))
+        write(REGISTRY_FILE, _registry_template(area_name, m1, m2))
+        write(PROTOCOL_FILE, _protocol(area_name, m1, m2))
+        write(str(Path(MAIL_DIR) / MAIL_README), _mail_readme(m1, m2))
+        write(str(Path(LOG_DIR) / f"{month}.md"), _log_template(stamp, month, m1, m2))
+        letter = f"{when.strftime('%Y-%m-%d-%H%M')}-示例话题交接.md"
+        write(str(Path(MAIL_DIR) / m2 / letter), _letter_template(stamp, m1, m2))
+        return created
 
     write(BOARD_FILE, _board(area_name, m1, m2, stamp))
     write(REGISTRY_FILE, _registry(area_name))

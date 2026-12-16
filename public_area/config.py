@@ -6,6 +6,8 @@
     theme     auto / light / dark
     layouts   左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
     agents    协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
+    graph_pos 关系图谱里手动拖过的节点位置，按数据目录分开：
+              { "<目录路径>": { "<对话线 key>": [x, y] } }（0..1 归一化坐标）
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ def config_path() -> Path:
 
 
 def _defaults() -> dict:
-    return {"data_dir": "", "theme": "auto", "layouts": {}, "agents": _agents.normalize_agents(None)}
+    return {"data_dir": "", "theme": "auto", "layouts": {}, "agents": _agents.normalize_agents(None), "graph_pos": {}}
 
 
 def load_config() -> dict:
@@ -42,6 +44,8 @@ def load_config() -> dict:
                 cfg["layouts"] = raw["layouts"]
             if isinstance(raw.get("agents"), list):
                 cfg["agents"] = _agents.normalize_agents(raw["agents"])
+            if isinstance(raw.get("graph_pos"), dict):
+                cfg["graph_pos"] = raw["graph_pos"]
     except (OSError, ValueError):
         pass
     return cfg
@@ -52,11 +56,13 @@ def save_config(cfg: dict) -> None:
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         layouts = cfg.get("layouts")
+        graph_pos = cfg.get("graph_pos")
         out = {
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
             "layouts": layouts if isinstance(layouts, dict) else {},
             "agents": _agents.normalize_agents(cfg.get("agents")),
+            "graph_pos": graph_pos if isinstance(graph_pos, dict) else {},
         }
         p.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:

@@ -152,6 +152,7 @@ class GNode:
     next: str
     where: str
     agent: int  # agents 里的下标，-1 = 没匹配到
+    key: str = ""  # 稳定标识（对话名 / agent 主线），手动拖过的位置按它记住
 
 
 @dataclass
@@ -315,6 +316,7 @@ def build_graph(d, agents: list[dict]) -> Graph:
             next=t.next,
             where=t.where,
             agent=agents_mod.agent_index_for(t.owner, agents),
+            key=_conv_key(t),
         )
         for i, t in enumerate(picked)
     ]

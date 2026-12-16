@@ -211,6 +211,36 @@ class ScaffoldTests(unittest.TestCase):
             scaffold.create_area(self.area, members=("a/b", "c"))
         self.assertFalse(self.area.exists())
 
+    def test_template_area_gives_example_topics_letter_and_graph(self):
+        scaffold.create_area(self.area, members=("阿明", "小美"), now=datetime(2026, 12, 15, 15, 30), template=True)
+        d = data.load(self.area)
+        self.assertTrue(data.looks_like_public_area(self.area))
+        self.assertEqual(len(d.topics), 2)
+        self.assertEqual([t.owner for t in d.topics], ["阿明", "小美"])
+        self.assertEqual(len(d.pending), 1)
+        l = d.pending[0]
+        self.assertEqual((l.folder, l.sender, l.receiver), ("小美", "阿明", "小美"))
+        self.assertIn("示例", l.subject)
+        self.assertEqual(len(d.logs[0].entries), 3)
+        self.assertEqual({e.who for e in d.logs[0].entries if e.who}, {"阿明", "小美"})
+        self.assertIn("初始化完成", " ".join(e.text for e in d.logs[0].entries))
+        self.assertTrue((self.area / "协议.md").is_file())
+        # 打开就能看到图谱：2 个点、1 条线（示例信 1 条依据）
+        ags = agents.ensure_agents_for(agents.normalize_agents(None), ("阿明", "小美"), fresh_defaults=True)
+        g = graph.build_graph(d, ags)
+        self.assertEqual([n.title for n in g.nodes], ["公共区维护", "示例话题"])
+        self.assertEqual(len(g.edges), 1)
+        e = g.edges[0]
+        self.assertEqual((e.a, e.b, e.weight), (0, 1, 1))
+        self.assertEqual(e.items[0]["kind"], "信")
+        self.assertTrue(g.nodes[0].key and g.nodes[1].key)
+        self.assertNotEqual(g.nodes[0].key, g.nodes[1].key)
+        # 空白新建（默认）不会带示例话题和示例信
+        blank = self.root / "空白区"
+        scaffold.create_area(blank, members=("阿明", "小美"), now=datetime(2026, 12, 15, 15, 30))
+        db = data.load(blank)
+        self.assertEqual((db.topics, db.pending), ([], []))
+
 
 class LayoutTests(unittest.TestCase):
     def test_default_views(self):
@@ -305,6 +335,35 @@ class LayoutTests(unittest.TestCase):
             ok, txt = data.load_doc(area, "备忘.md")
             self.assertTrue(ok and "第一条" in txt)
             self.assertEqual(data.load_doc(area, "不存在.md"), (False, ""))
+
+    def test_graph_pos_per_dir_and_persist(self):
+        tmp = tempfile.TemporaryDirectory()
+        old = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = tmp.name
+        try:
+            a, b = Path(tmp.name) / "a", Path(tmp.name) / "b"
+            cfg = config.load_config()
+            self.assertEqual(layout.get_graph_pos(cfg, a), {})
+            layout.set_graph_pos(cfg, a, {"c:毕设": (0.25, 1.2), "a:workbuddy": (-0.1, 0.4)})
+            config.save_config(cfg)
+            cfg2 = config.load_config()
+            self.assertEqual(layout.get_graph_pos(cfg2, a), {"c:毕设": (0.25, 1.2), "a:workbuddy": (-0.1, 0.4)})
+            self.assertEqual(layout.get_graph_pos(cfg2, b), {})
+            # 坏数据不崩、被丢掉或夹回范围
+            layout.set_graph_pos(cfg2, b, {"x": (float("nan"), 0.5), "y": (9, 0.5), "z": (0.2,)})
+            got_b = layout.get_graph_pos(cfg2, b)
+            self.assertEqual(got_b, {"y": (1.5, 0.5)})
+            layout.set_graph_pos(cfg2, a, {})
+            layout.set_graph_pos(cfg2, b, {})
+            config.save_config(cfg2)
+            self.assertEqual(layout.get_graph_pos(config.load_config(), a), {})
+            self.assertEqual(config.load_config()["graph_pos"], {})
+        finally:
+            if old is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = old
+            tmp.cleanup()
 
 
 class ThemeConfigTests(unittest.TestCase):

@@ -347,8 +347,10 @@ class App:
         self._press_xy = (0, 0)
         self._drag_key: str | None = None
         self._drag_orig = -1
-        self._drag_to = -1
-        self._drop_ind: tk.Frame | None = None
+        self._drag_pos = -1
+        self._drag_h = 0
+        self._drag_src_order: list[str] = []
+        self._drag_gap: tk.Frame | None = None
         self._last_click: tuple[str, float] = ("", 0.0)
         self._rename_item: NavItem | None = None
         self._add_editing = False
@@ -365,6 +367,15 @@ class App:
         self._graph_sel: tuple | None = None      # ("node", id) / ("edge", (a, b))
         self._graph_nodes: list[tuple] = []       # (id, x, y, r) 屏幕坐标
         self._graph_edges: list[tuple] = []       # (edge, x1, y1, x2, y2)
+        self._graph_key_of: dict[int, str] = {}   # 节点 id -> 稳定 key
+        self._graph_world: dict[str, tuple[float, float]] = {}  # key -> 0..1 世界坐标
+        self._graph_pos: dict[str, tuple[float, float]] = {}    # 手动拖过的位置（按当前目录）
+        self._gframe: tuple | None = None         # 当前屏幕变换参数
+        self._gv_zoom = 1.0                       # 滚轮缩放
+        self._gv_pan = [0.0, 0.0]                 # 拖空白平移（像素）
+        self._g_drag: dict | None = None          # 按下-拖动-松开 状态
+        self._graph_reset_bb: tuple | None = None  # 「重置布局」文字命中区
+        self._graph_hint_bb: tuple | None = None
 
         self._build()
         self._style()
@@ -377,6 +388,7 @@ class App:
         else:
             self.data_dir = None
 
+        self._graph_pos = layout.get_graph_pos(self.cfg, self.data_dir) if self.data_dir is not None else {}
         self.views = self._views_for_dir()
         self._ensure_current()
         self._rebuild_nav()
@@ -897,7 +909,8 @@ class App:
         self.add_item = None
         self._add_editing = False
         self._add_box = self._add_entry = self._add_msg = None
-        self._drop_ind = None
+        self._drag_gap = None
+        self._drag_key = None
         self._rename_item = None
         for v in self.views:
             key = layout.view_key(v)
@@ -925,7 +938,7 @@ class App:
         self._press_xy = (e.x_root, e.y_root)
         self._drag_key = None
         self._drag_orig = next((i for i, v in enumerate(self.views) if layout.view_key(v) == key), -1)
-        self._drag_to = -1
+        self._drag_pos = self._drag_orig
 
     def _nav_motion(self, key: str, e):
         if self._press_key != key:
@@ -935,27 +948,21 @@ class App:
             dy = abs(e.y_root - self._press_xy[1])
             if dx < self.S(5) and dy < self.S(5):
                 return
-            if self._drag_orig < 0:
+            if self._drag_orig < 0 or self.add_item is None:
                 return
-            self._drag_key = key
-            item = self.navs.get(key)
-            if item is not None:
-                item.config(cursor="fleur")
-                item.lbl.config(cursor="fleur")
-        self._drag_to = self._drop_index(e.y_root)
-        self._paint_drop_indicator(self._drag_to)
+            self._begin_drag(key, e)
+        self._drag_move(e)
 
     def _nav_release(self, key: str, e):
         if self._press_key != key:
             return
         self._press_key = None
         if self._drag_key == key:
-            src, to = self._drag_orig, self._drag_to
-            self._clear_drag()
+            src, pos = self._drag_orig, self._drag_pos
+            self._finish_drag()
             self._last_click = ("", 0.0)
-            self._drop_view(src, to)
+            self._drop_view(src, pos)
             return
-        self._clear_drag()
         now = time.monotonic()
         lk, lt = self._last_click
         if lk == key and now - lt < 0.5:
@@ -965,58 +972,110 @@ class App:
             self._last_click = (key, now)
             self.show_view(key)
 
-    def _drop_index(self, y_root: float) -> int:
-        items = list(self.navs.values())
-        for i, it in enumerate(items):
-            try:
-                mid = it.winfo_rooty() + it.winfo_height() / 2
-            except tk.TclError:
-                continue
-            if y_root < mid:
-                return i
-        return len(items)
+    # ---- 拖动换位：拖起来的行跟着鼠标走，其余行实时让路（空位槽跟着鼠标移动） ----
 
-    def _paint_drop_indicator(self, idx: int):
-        items = list(self.navs.values())
-        if not items:
+    def _begin_drag(self, key: str, e):
+        item = self.navs.get(key)
+        if item is None:
             return
-        h = self.S(2)
-        if self._drop_ind is None or not self._drop_ind.winfo_exists():
-            self._drop_ind = tk.Frame(self.nav_frame, bg=self.pal["accent"], height=h, bd=0)
-        ind = self._drop_ind
-        top = self.nav_frame.winfo_rooty()
-        if idx < len(items):
-            y = items[idx].winfo_rooty() - top - self.S(2)
-        else:
-            last = items[-1]
-            y = last.winfo_rooty() - top + last.winfo_height() + self.S(1)
-        ind.place(x=0, y=max(0, y), relwidth=1, height=h)
-        ind.lift()
+        self._drag_key = key
+        self._last_click = ("", 0.0)
+        self._drag_src_order = [layout.view_key(v) for v in self.views]
+        self._drag_pos = self._drag_orig
+        h = max(self.S(20), item.winfo_height())
+        self._drag_h = h
+        pal = self.pal
+        # 1) 把被拖的行从 pack 里取出来，改成跟鼠标的浮层
+        item.pack_forget()
+        item.configure(highlightthickness=1, highlightbackground=pal["accent"], highlightcolor=pal["accent"])
+        # 2) 原位置放一个等高的「空位槽」，其余行会为它让路
+        gap = tk.Frame(self.nav_frame, height=h, bg=pal["accent_soft"])
+        self._drag_gap = gap
+        self._place_gap(self._drag_pos)
+        item.place(x=0, y=0, relwidth=1.0, height=h)
+        item.lift()
+        self._float_drag(e.y_root)
 
-    def _clear_drag(self):
+    def _place_gap(self, pos: int):
+        gap = self._drag_gap
+        if gap is None or self.add_item is None:
+            return
+        others = [self.navs[k] for k in self._drag_src_order if k != self._drag_key and k in self.navs]
+        pos = max(0, min(len(others), pos))
+        opts = {"fill": "x", "pady": self.S(1)}
+        if pos < len(others):
+            gap.pack_configure(before=others[pos], **opts)
+        else:
+            gap.pack_configure(before=self.add_item, **opts)
+
+    def _float_drag(self, y_root: float):
+        item = self.navs.get(self._drag_key or "")
+        if item is None or self.add_item is None:
+            return
+        top = self.nav_frame.winfo_rooty()
+        y = y_root - top - self._drag_h / 2
+        total = (self.add_item.winfo_y() + self.add_item.winfo_height()) if self.add_item.winfo_exists() else self._drag_h
+        y = max(-self.S(2), min(total - self._drag_h + self.S(2), y))
+        try:
+            item.place_configure(x=0, y=int(y), relwidth=1.0, height=self._drag_h)
+        except tk.TclError:
+            pass
+
+    def _drag_move(self, e):
+        if self._drag_gap is None:
+            return
+        try:
+            self._float_drag(e.y_root)
+            self.root.update_idletasks()
+            top = self.nav_frame.winfo_rooty()
+            cy = e.y_root - top
+            pos = 0
+            for k in self._drag_src_order:
+                if k == self._drag_key:
+                    continue
+                w = self.navs.get(k)
+                if w is None:
+                    continue
+                if cy > w.winfo_y() + w.winfo_height() / 2:
+                    pos += 1
+            if pos != self._drag_pos:
+                self._drag_pos = pos
+                self._place_gap(pos)
+        except tk.TclError:
+            pass
+
+    def _finish_drag(self):
         k = self._drag_key
         self._drag_key = None
         self._drag_orig = -1
-        self._drag_to = -1
-        if self._drop_ind is not None:
+        self._drag_pos = -1
+        if self._drag_gap is not None:
             try:
-                self._drop_ind.place_forget()
+                self._drag_gap.destroy()
             except tk.TclError:
                 pass
+            self._drag_gap = None
         if k:
             item = self.navs.get(k)
             if item is not None:
                 try:
-                    item.config(cursor="hand2")
-                    item.lbl.config(cursor="hand2")
+                    item.place_forget()
+                    item.configure(highlightthickness=0, cursor="hand2")
+                    item.lbl.configure(cursor="hand2")
                 except tk.TclError:
                     pass
 
-    def _drop_view(self, src: int, target: int):
-        if not (0 <= src < len(self.views)) or target < 0:
+    def _drop_view(self, src: int, pos: int):
+        if not (0 <= src < len(self.views)) or pos < 0:
             return
+        # pos 是「去掉被拖项后的插入位置」；换成 move_view 的语义（原列表里插到第几项之前）
+        target = pos + 1 if pos >= src else pos
         new = layout.move_view(self.views, src, target)
         if [layout.view_key(v) for v in new] == [layout.view_key(v) for v in self.views]:
+            # 位置没变：不用重排数据，只把被取出的行放回原处（重建一遍最稳）
+            self._rebuild_nav()
+            self._update_chrome()
+            self._show_view_meta()
             return
         self.views = new
         self._apply_views(refresh=True)
@@ -1456,15 +1515,15 @@ class App:
             return
         self._adopt_dir(p)
 
-    def _ask_members(self, folder: str) -> tuple[str, str] | None:
-        """新建骨架前问两位协作者的名字（写进公告板/协议/信箱，自动配色）；取消返回 None。"""
+    def _ask_members(self, folder: str) -> tuple[str, str, bool] | None:
+        """新建骨架前问两位协作者的名字与起步方式（空白 / 示例模板）；取消返回 None。"""
         pal, f, S = self.pal, self.fonts, self.S
         dlg = tk.Toplevel(self.root)
-        dlg.title("新建 · 协作者名字")
+        dlg.title("新建 · 协作者与起步方式")
         dlg.configure(bg=pal["panel"])
         dlg.transient(self.root)
         dlg.resizable(False, False)
-        out: dict[str, tuple[str, str] | None] = {"v": None}
+        out: dict[str, tuple[str, str, bool] | None] = {"v": None}
 
         tk.Label(
             dlg, text=f"在「{folder}」新建一套资料", font=f["h2"],
@@ -1475,7 +1534,7 @@ class App:
             text="填两位协作者的名字：写进公告板小节、登记表和信箱文件夹，并按名字自动配色"
                  "（名字会立刻有颜色；以后可在设置页改颜色/改名）。",
             font=f["small"], fg=pal["muted"], bg=pal["panel"],
-            anchor="w", justify="left", wraplength=S(420),
+            anchor="w", justify="left", wraplength=S(460),
         ).pack(fill="x", padx=S(20))
 
         form = tk.Frame(dlg, bg=pal["panel"])
@@ -1497,8 +1556,25 @@ class App:
             ent.pack(side="left", fill="x", expand=True, ipady=S(4))
             entries.append(ent)
 
+        # 起步方式：空白骨架（自己搭） / 示例模板（带示例话题、示例信，打开就能看到效果）
+        tk.Label(
+            form, text="起步方式", font=f["small_bold"], fg=pal["muted"], bg=pal["panel"], anchor="w",
+        ).pack(fill="x", pady=(S(10), S(2)))
+        tpl_var = tk.StringVar(value="blank")
+        for val, txt in (
+            ("blank", "空白：自己搭 —— 只生成骨架（公告板 / 登记表 / 协议 / 信箱 / 日志）"),
+            ("tpl", "示例模板 —— 另带 2 条示例话题、1 封示例信、示例日志，方便先看效果，之后可删"),
+        ):
+            rb = tk.Radiobutton(
+                form, text=txt, variable=tpl_var, value=val, font=f["small"], fg=pal["ink"],
+                bg=pal["panel"], activebackground=pal["panel"], activeforeground=pal["ink"],
+                selectcolor=pal["panel_hover"], highlightthickness=0, bd=0,
+                anchor="w", justify="left", wraplength=S(470),
+            )
+            rb.pack(fill="x", pady=S(1))
+
         err = tk.Label(dlg, text="", font=f["small"], fg=pal["warn"], bg=pal["panel"], anchor="w")
-        err.pack(fill="x", padx=S(20))
+        err.pack(fill="x", padx=S(20), pady=(S(4), 0))
 
         def ok(_=None):
             m1 = entries[0].get().strip()
@@ -1512,7 +1588,7 @@ class App:
             if any(ch in m for m in (m1, m2) for ch in '\\/:*?"<>|'):
                 err.config(text='名字里不能有 \\ / : * ? " < > |')
                 return
-            out["v"] = (m1, m2)
+            out["v"] = (m1, m2, tpl_var.get() == "tpl")
             dlg.destroy()
 
         def cancel(_=None):
@@ -1549,11 +1625,13 @@ class App:
             self._set_data_dir(p, save=True)
             return
         if scaffold.is_empty_dir(p):
-            members = self._ask_members(p.name or str(p))
-            if members is None:
+            ans = self._ask_members(p.name or str(p))
+            if ans is None:
                 return
+            m1, m2, use_template = ans
+            members = (m1, m2)
             try:
-                scaffold.create_area(p, members=members)
+                scaffold.create_area(p, members=members, template=use_template)
             except (OSError, ValueError) as exc:
                 messagebox.showerror(
                     "新建失败",
@@ -1587,6 +1665,7 @@ class App:
             config.save_config(self.cfg)
         self.views = self._views_for_dir()
         self._ensure_current()
+        self._reset_graph_state()
         self._leave_settings()
         self.known_letters = set()
         self.open_letters = set()
@@ -1717,10 +1796,25 @@ class App:
         self.graph_frame = tk.Frame(self.card, bg=pal["panel"])
         self.graph_canvas = tk.Canvas(self.graph_frame, bg=pal["panel"], highlightthickness=0, bd=0)
         self.graph_canvas.pack(side="left", fill="both", expand=True)
-        self.graph_canvas.bind("<Button-1>", self._graph_click)
+        self.graph_canvas.bind("<ButtonPress-1>", self._graph_press)
+        self.graph_canvas.bind("<B1-Motion>", self._graph_drag_motion)
+        self.graph_canvas.bind("<ButtonRelease-1>", self._graph_release)
         self.graph_canvas.bind("<Motion>", self._graph_motion)
+        self.graph_canvas.bind("<Double-Button-1>", self._graph_double)
+        self.graph_canvas.bind("<MouseWheel>", self._graph_wheel)
         self.graph_canvas.bind("<Configure>", self._on_graph_configure)
         self.graph_canvas.bind("<Leave>", lambda e: self.graph_canvas and self.graph_canvas.config(cursor="arrow"))
+
+    def _reset_graph_state(self):
+        self._graph_pos = layout.get_graph_pos(self.cfg, self.data_dir) if self.data_dir is not None else {}
+        self._graph_world = {}
+        self._graph_key_of = {}
+        self._gv_zoom = 1.0
+        self._gv_pan = [0.0, 0.0]
+        self._g_drag = None
+        self._graph_sel = None
+        self._detail_key = None
+        self._clear_graph_detail()
 
     def _on_graph_configure(self, _e):
         if self._graph_active():
@@ -1765,6 +1859,8 @@ class App:
         d = self.data
         if d is None or self.error:
             self._graph = None
+            self._gframe = None
+            self._graph_reset_bb = None
             self._clear_graph_detail()
             w = cv.winfo_width() or S(500)
             h = cv.winfo_height() or S(360)
@@ -1811,21 +1907,43 @@ class App:
                 text="登记表里还没有话题线\n在 登记表.md 里加一行话题（谁在管），这里会自动长出节点；\n信箱里的往来信会自动连成线",
                 font=f["body"], fill=pal["muted"], justify="center",
             )
+            self._gframe = None
+            self._graph_reset_bb = None
             self._sync_graph_detail()
             return
 
-        pos = graph_mod.layout_positions(g)
+        # ---- 世界坐标（0..1）→ 屏幕：基础铺满画布 + 缩放 / 平移；手动拖过的节点用记住的位置 ----
+        base = graph_mod.layout_positions(g)
+        self._graph_key_of = {}
+        world: dict[str, tuple[float, float]] = {}
+        for n in g.nodes:
+            key = n.key or f"n{n.id}"
+            self._graph_key_of[n.id] = key
+            world[key] = self._graph_pos.get(key, base.get(n.id, (0.5, 0.5)))
+        self._graph_world = world
+
         padx = S(74)
         top = S(56)
-        bottom = S(50)
+        bottom = S(70)
         x0, x1 = padx, max(padx + 10, W - padx)
         y0, y1 = top, max(top + 10, H - bottom)
-        screen: dict[int, tuple[float, float]] = {}
-        for n in g.nodes:
-            nx, ny = pos.get(n.id, (0.5, 0.5))
-            screen[n.id] = (x0 + nx * (x1 - x0), y0 + ny * (y1 - y0))
+        Cx, Cy = W / 2.0, H / 2.0
+        z = self._gv_zoom
+        panx, pany = self._gv_pan
+        self._gframe = (x0, x1, y0, y1, Cx, Cy, z, panx, pany)
+
+        def to_screen(wx: float, wy: float) -> tuple[float, float]:
+            px = x0 + wx * (x1 - x0)
+            py = y0 + wy * (y1 - y0)
+            return Cx + (px - Cx) * z + panx, Cy + (py - Cy) * z + pany
+
+        screen: dict[int, tuple[float, float]] = {
+            n.id: to_screen(*world[self._graph_key_of[n.id]]) for n in g.nodes
+        }
 
         dark = theme.resolve(self.theme_mode) == "dark"
+        rscale = min(1.45, max(0.72, 0.7 + 0.3 * z))
+        wscale = min(1.6, max(0.8, z))
 
         def chip(txt: str, fill: str, font) -> int:
             """带面板底色的小标签：压在线上也不花。"""
@@ -1842,7 +1960,7 @@ class App:
             bx, by = screen[e.b]
             sel = bool(self._graph_sel and self._graph_sel[0] == "edge" and tuple(self._graph_sel[1]) == (e.a, e.b))
             color = pal["accent"] if sel else pal["line_strong"]
-            w = max(1, int(round(1.2 + min(e.weight, 8) * 0.45)))
+            w = max(1, int(round((1.2 + min(e.weight, 8) * 0.45) * wscale)))
             cv.create_line(ax, ay, bx, by, fill=color, width=(w + 2 if sel else w), capstyle="round")
             if e.weight >= 2:
                 wt = cv.create_text(
@@ -1856,7 +1974,7 @@ class App:
         # 再画点
         for n in g.nodes:
             cx, cy = screen[n.id]
-            rad = S(19) + min(g.degree(n.id), 8) * S(2.2)
+            rad = int(round((S(19) + min(g.degree(n.id), 8) * S(2.2)) * rscale))
             if n.agent >= 0:
                 c = self._agent_color(n.agent)
                 fill = agents_mod.node_bg(c, pal, dark)
@@ -1874,6 +1992,18 @@ class App:
             txt = cv.create_text(cx, cy + rad + S(13), text=shown, font=f["sub_bold"], fill=label_fg, anchor="n")
             chip(txt, pal["panel"], f["sub_bold"])
             self._graph_nodes.append((n.id, cx, cy, rad))
+
+        # 底部操作提示 + 「重置布局」
+        hint = "拖动节点调整位置 · 拖空白平移 · 滚轮缩放 · 双击空白复位"
+        ht = cv.create_text(W - S(16), H - S(12), anchor="se", text=hint, font=f["small"], fill=pal["muted"])
+        hb = cv.bbox(ht)
+        rt = cv.create_text(
+            (hb[0] if hb else W - S(230)) - S(14), H - S(12), anchor="se",
+            text="重置布局", font=f["small_bold"], fill=pal["accent"],
+        )
+        rb = cv.bbox(rt)
+        self._graph_reset_bb = (rb[0] - S(4), rb[1] - S(2), rb[2] + S(4), rb[3] + S(2)) if rb else None
+        self._graph_hint_bb = hb
 
         self._sync_graph_detail()
 
@@ -2016,45 +2146,155 @@ class App:
         qx, qy = x1 + t * dx, y1 + t * dy
         return ((px - qx) ** 2 + (py - qy) ** 2) ** 0.5
 
-    def _graph_click(self, e):
-        if not self._graph_active() or self._graph is None:
-            return
-        x, y = e.x, e.y
+    def _graph_hit_node(self, x: float, y: float) -> int | None:
         for nid, cx, cy, rad in self._graph_nodes:
             if (x - cx) ** 2 + (y - cy) ** 2 <= (rad + self.S(5)) ** 2:
-                self._graph_sel = ("node", nid)
-                self._detail_key = None
-                self._draw_graph()
-                return
+                return nid
+        return None
+
+    def _graph_hit_edge(self, x: float, y: float):
         best, bd = None, 1e9
         for ed, x1, y1, x2, y2 in self._graph_edges:
             dd = self._dist_seg(x, y, x1, y1, x2, y2)
             if dd < bd:
                 bd, best = dd, ed
         if best is not None and bd <= max(self.S(8), 6):
-            self._graph_sel = ("edge", (best.a, best.b))
-            self._detail_key = None
-            self._draw_graph()
-            return
-        if self._graph_sel is not None:
-            self._graph_sel = None
-            self._detail_key = None
-            self._draw_graph()
+            return best
+        return None
 
-    def _graph_motion(self, e):
-        if not self._graph_active() or self.graph_canvas is None:
+    def _graph_to_world(self, sx: float, sy: float) -> tuple[float, float]:
+        x0, x1, y0, y1, Cx, Cy, z, panx, pany = self._gframe
+        px = (sx - panx - Cx) / z + Cx
+        py = (sy - pany - Cy) / z + Cy
+        return (px - x0) / max(1e-6, x1 - x0), (py - y0) / max(1e-6, y1 - y0)
+
+    def _graph_press(self, e):
+        if not self._graph_active() or self._graph is None or self._gframe is None:
             return
         x, y = e.x, e.y
-        hit = False
-        for _nid, cx, cy, rad in self._graph_nodes:
-            if (x - cx) ** 2 + (y - cy) ** 2 <= (rad + self.S(5)) ** 2:
-                hit = True
-                break
-        if not hit:
-            for _ed, x1, y1, x2, y2 in self._graph_edges:
-                if self._dist_seg(x, y, x1, y1, x2, y2) <= max(self.S(8), 6):
-                    hit = True
-                    break
+        d: dict = {"moved": False, "start": (x, y), "pan0": list(self._gv_pan), "mode": "bg"}
+        bb = self._graph_reset_bb
+        if bb and bb[0] <= x <= bb[2] and bb[1] <= y <= bb[3]:
+            d["mode"] = "reset"
+            self._g_drag = d
+            return
+        nid = self._graph_hit_node(x, y)
+        if nid is not None:
+            cx, cy = next((cx, cy) for i, cx, cy, _r in self._graph_nodes if i == nid)
+            d.update({
+                "mode": "node", "nid": nid, "key": self._graph_key_of.get(nid),
+                "offset": (x - cx, y - cy),
+            })
+            self._g_drag = d
+            return
+        ed = self._graph_hit_edge(x, y)
+        if ed is not None:
+            d.update({"mode": "edge", "edge": ed})
+        self._g_drag = d
+
+    def _graph_drag_motion(self, e):
+        if not self._graph_active() or self.graph_canvas is None or self._g_drag is None:
+            return
+        d = self._g_drag
+        if not d["moved"]:
+            if abs(e.x - d["start"][0]) < self.S(4) and abs(e.y - d["start"][1]) < self.S(4):
+                return
+            d["moved"] = True
+            if d["mode"] != "reset":
+                self.graph_canvas.config(cursor="fleur")
+        mode = d["mode"]
+        if mode == "node":
+            ox, oy = d["offset"]
+            wx, wy = self._graph_to_world(e.x - ox, e.y - oy)
+            wx = min(1.5, max(-0.5, wx))
+            wy = min(1.5, max(-0.5, wy))
+            key = d.get("key")
+            if key:
+                self._graph_world[key] = (wx, wy)
+                self._graph_pos[key] = (wx, wy)
+            self._draw_graph()
+        elif mode in ("bg", "edge"):
+            self._gv_pan = [d["pan0"][0] + e.x - d["start"][0], d["pan0"][1] + e.y - d["start"][1]]
+            self._draw_graph()
+
+    def _graph_release(self, e):
+        d = self._g_drag
+        self._g_drag = None
+        if self.graph_canvas is not None:
+            try:
+                self.graph_canvas.config(cursor="arrow")
+            except tk.TclError:
+                pass
+        if d is None or not self._graph_active():
+            return
+        if d["mode"] == "reset":
+            if not d["moved"]:
+                self._graph_reset_layout()
+            return
+        if d["moved"]:
+            if d["mode"] == "node":
+                self._save_graph_pos()
+            return
+        # 没拖动 → 当作点击
+        if d["mode"] == "node":
+            self._graph_sel = ("node", d["nid"])
+        elif d["mode"] == "edge":
+            ed = d["edge"]
+            self._graph_sel = ("edge", (ed.a, ed.b))
+        else:
+            if self._graph_sel is None:
+                return
+            self._graph_sel = None
+        self._detail_key = None
+        self._draw_graph()
+
+    def _graph_double(self, e):
+        if not self._graph_active() or self._gframe is None:
+            return
+        if self._graph_hit_node(e.x, e.y) is not None or self._graph_hit_edge(e.x, e.y) is not None:
+            return
+        self._g_drag = None
+        self._gv_zoom = 1.0
+        self._gv_pan = [0.0, 0.0]
+        self._draw_graph()
+
+    def _graph_wheel(self, e):
+        if not self._graph_active() or self._gframe is None:
+            return "break"
+        delta = getattr(e, "delta", 0)
+        if not delta:
+            return "break"
+        x0, x1, y0, y1, Cx, Cy, z, panx, pany = self._gframe
+        f = 1.1 if delta > 0 else 1 / 1.1
+        nz = min(2.6, max(0.45, z * f))
+        f = nz / z
+        self._gv_zoom = nz
+        self._gv_pan = [e.x - Cx - ((e.x - Cx - panx) * f), e.y - Cy - ((e.y - Cy - pany) * f)]
+        self._draw_graph()
+        return "break"
+
+    def _save_graph_pos(self):
+        if self.data_dir is None:
+            return
+        layout.set_graph_pos(self.cfg, self.data_dir, self._graph_pos)
+        config.save_config(self.cfg)
+
+    def _graph_reset_layout(self):
+        self._graph_pos = {}
+        self._save_graph_pos()
+        self._gv_zoom = 1.0
+        self._gv_pan = [0.0, 0.0]
+        self._g_drag = None
+        self._draw_graph()
+
+    def _graph_motion(self, e):
+        if not self._graph_active() or self.graph_canvas is None or self._g_drag is not None:
+            return
+        x, y = e.x, e.y
+        hit = self._graph_hit_node(x, y) is not None or self._graph_hit_edge(x, y) is not None
+        bb = self._graph_reset_bb
+        if not hit and bb and bb[0] <= x <= bb[2] and bb[1] <= y <= bb[3]:
+            hit = True
         self.graph_canvas.config(cursor="hand2" if hit else "arrow")
 
     # ---------------- 渲染 ----------------
