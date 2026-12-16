@@ -1549,6 +1549,90 @@ class App:
             return
         self._adopt_dir(p)
 
+    def _ask_members(self, folder: str) -> tuple[str, str] | None:
+        """新建骨架前问两位协作者的名字（写进公告板/协议/信箱，自动配色）；取消返回 None。"""
+        pal, f, S = self.pal, self.fonts, self.S
+        dlg = tk.Toplevel(self.root)
+        dlg.title("新建 · 协作者名字")
+        dlg.configure(bg=pal["panel"])
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        out: dict[str, tuple[str, str] | None] = {"v": None}
+
+        tk.Label(
+            dlg, text=f"在「{folder}」新建一套资料", font=f["h2"],
+            fg=pal["ink"], bg=pal["panel"], anchor="w",
+        ).pack(fill="x", padx=S(20), pady=(S(16), S(4)))
+        tk.Label(
+            dlg,
+            text="填两位协作者的名字：写进公告板小节、登记表和信箱文件夹，并按名字自动配色"
+                 "（名字会立刻有颜色；以后可在设置页改颜色/改名）。",
+            font=f["small"], fg=pal["muted"], bg=pal["panel"],
+            anchor="w", justify="left", wraplength=S(420),
+        ).pack(fill="x", padx=S(20))
+
+        form = tk.Frame(dlg, bg=pal["panel"])
+        form.pack(fill="x", padx=S(20), pady=(S(12), S(4)))
+        entries: list[tk.Entry] = []
+        for label, default in (("协作者 1", scaffold.DEFAULT_MEMBERS[0]), ("协作者 2", scaffold.DEFAULT_MEMBERS[1])):
+            row = tk.Frame(form, bg=pal["panel"])
+            row.pack(fill="x", pady=S(4))
+            tk.Label(
+                row, text=label, font=f["small_bold"], fg=pal["muted"], bg=pal["panel"],
+                width=9, anchor="w",
+            ).pack(side="left")
+            ent = tk.Entry(
+                row, font=f["body"], bg=pal["bg"], fg=pal["ink"], insertbackground=pal["ink"],
+                relief="flat", highlightthickness=1, highlightbackground=pal["line"],
+                highlightcolor=pal["accent"], width=26,
+            )
+            ent.insert(0, default)
+            ent.pack(side="left", fill="x", expand=True, ipady=S(4))
+            entries.append(ent)
+
+        err = tk.Label(dlg, text="", font=f["small"], fg=pal["warn"], bg=pal["panel"], anchor="w")
+        err.pack(fill="x", padx=S(20))
+
+        def ok(_=None):
+            m1 = entries[0].get().strip()
+            m2 = entries[1].get().strip()
+            if not m1 or not m2:
+                err.config(text="两个名字都要填")
+                return
+            if m1 == m2:
+                err.config(text="两位协作者的名字不能相同")
+                return
+            if any(ch in m for m in (m1, m2) for ch in '\\/:*?"<>|'):
+                err.config(text='名字里不能有 \\ / : * ? " < > |')
+                return
+            out["v"] = (m1, m2)
+            dlg.destroy()
+
+        def cancel(_=None):
+            dlg.destroy()
+
+        btns = tk.Frame(dlg, bg=pal["panel"])
+        btns.pack(fill="x", padx=S(20), pady=(S(8), S(16)))
+        self._mk_btn(btns, "取消", cancel, padx=14, pady=4).pack(side="right")
+        self._mk_btn(btns, "新建", ok, primary=True, padx=14, pady=4).pack(side="right", padx=(0, S(8)))
+
+        dlg.bind("<Return>", ok)
+        dlg.bind("<Escape>", cancel)
+        dlg.protocol("WM_DELETE_WINDOW", cancel)
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 3)
+        dlg.geometry(f"+{x}+{y}")
+        try:
+            dlg.grab_set()
+            entries[0].focus_set()
+            entries[0].select_range(0, "end")
+        except tk.TclError:
+            pass
+        self.root.wait_window(dlg)
+        return out["v"]
+
     def _adopt_dir(self, p: Path) -> None:
         """采用一个目录：已有资料就打开，空文件夹就新建骨架，否则提示、不写入。"""
         if not p.is_dir():
@@ -1558,8 +1642,11 @@ class App:
             self._set_data_dir(p, save=True)
             return
         if scaffold.is_empty_dir(p):
+            members = self._ask_members(p.name or str(p))
+            if members is None:
+                return
             try:
-                scaffold.create_area(p)
+                scaffold.create_area(p, members=members)
             except (OSError, ValueError) as exc:
                 messagebox.showerror(
                     "新建失败",
@@ -1567,6 +1654,14 @@ class App:
                     parent=self.root,
                 )
                 return
+            # 新建骨架里的成员名登记进 agent 名单并自动配色：
+            # 公告板小节标题 / 登记表「谁在管」/ 图谱节点立刻有颜色，不用再手动去设置页加
+            fresh = not self.cfg.get("data_dir") and agents_mod.is_default_agents(self.agents)
+            new_agents = agents_mod.ensure_agents_for(self.agents, members, fresh_defaults=fresh)
+            if new_agents != self.agents:
+                self.agents = new_agents
+                self._save_agents()
+                self._apply_tags()
             self._set_data_dir(p, save=True)
             return
         messagebox.showwarning(
@@ -1806,7 +1901,7 @@ class App:
         if not g.nodes:
             cv.create_text(
                 W / 2, H / 2,
-                text="登记表里还没有话题线\n在 登记表.md 里加一行话题，这里就会自动出现",
+                text="登记表里还没有话题线\n在 登记表.md 里加一行话题（谁在管），这里会自动长出节点；\n信箱里的往来信会自动连成线",
                 font=f["body"], fill=pal["muted"], justify="center",
             )
             self._sync_graph_detail()
@@ -2228,7 +2323,13 @@ class App:
         for i, t in enumerate(d.topics):
             if i:
                 w.nl()
-            w.inline(t.topic, ("h3",), bold="bold_h3")
+            idx = self._agent_idx(t.owner or "")
+            if idx >= 0:
+                w.ins("●  ", f"dot_ag{idx}")
+                w.inline(t.topic, (f"bh_ag{idx}",), bold=f"bh_ag{idx}")
+            else:
+                w.ins("●  ", "dot_other")
+                w.inline(t.topic, ("bh_plain",), bold="bh_plain")
             w.nl()
             w.ins(" " + (t.owner or "—") + " ", self._badge(t.owner))
             w.nl()

@@ -137,6 +137,39 @@ def next_agent_name(agents: list[dict]) -> str:
     return f"Agent{n}"
 
 
+def is_default_agents(agents: list[dict]) -> bool:
+    """当前名单是不是还没动过的出厂默认（DeepSeek Harness / WorkBuddy 两条）。"""
+    cur = normalize_agents(agents)
+    if len(cur) != len(DEFAULT_AGENTS):
+        return False
+    for a, d in zip(cur, DEFAULT_AGENTS):
+        if a.get("name") != d["name"] or a.get("color") != d["color"]:
+            return False
+        if list(a.get("aliases") or []) != list(d["aliases"]):
+            return False
+    return True
+
+
+def ensure_agents_for(agents: list[dict], names, fresh_defaults: bool = False) -> list[dict]:
+    """保证 names 里的协作者名都在 agent 名单里；缺的按调色板补一个颜色。
+
+    新建骨架时用：公告板小节标题、登记表徽标、图谱节点按「名字」认 agent，
+    名单里没有就只能显示灰色。fresh_defaults=True 且名单还是出厂默认时，直接换成这些成员名
+    （给第一次用这套软件的人：不留 DeepSeek Harness / WorkBuddy 两个用不上的默认项）。
+    """
+    out = [] if fresh_defaults else normalize_agents(agents)
+    changed = bool(fresh_defaults)
+    for raw in names or ():
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        if agent_index_for(name, out) >= 0:
+            continue
+        out.append({"name": name, "aliases": [name], "color": next_color(out)})
+        changed = True
+    return normalize_agents(out) if (changed and out) else normalize_agents(agents)
+
+
 def _rgb(hex_color: str) -> tuple[int, int, int]:
     s = hex_color.lstrip("#")
     if len(s) == 3:

@@ -389,6 +389,26 @@ class AgentTests(unittest.TestCase):
         ags.append({"name": "Agent1", "aliases": ["Agent1"], "color": "#000000"})
         self.assertEqual(agents.next_agent_name(ags), "Agent2")
 
+    def test_ensure_agents_for_new_members(self):
+        defaults = agents.normalize_agents(None)
+        self.assertTrue(agents.is_default_agents(defaults))
+        # 已有名单：缺的成员名补进来并自动配色，已有的不重复加
+        out = agents.ensure_agents_for(defaults, ("成员A", "成员B"))
+        self.assertEqual([a["name"] for a in out], ["DeepSeek Harness", "WorkBuddy", "成员A", "成员B"])
+        self.assertEqual(len({a["color"] for a in out}), 4)
+        self.assertEqual([a["name"] for a in agents.ensure_agents_for(out, ("成员A",))], [a["name"] for a in out])
+        # 第一次用（出厂默认）：换成成员名，不留用不上的默认两项；成员名给上色
+        fresh = agents.ensure_agents_for(defaults, ("小王", "小李"), fresh_defaults=True)
+        self.assertEqual([a["name"] for a in fresh], ["小王", "小李"])
+        self.assertTrue(all(a["color"].startswith("#") for a in fresh))
+        # 已不是默认名单时 fresh_defaults 也不清空别人的配置
+        keep = agents.ensure_agents_for(defaults, ("成员A", "成员B"), fresh_defaults=False)
+        self.assertEqual(len(keep), 4)
+        self.assertFalse(agents.is_default_agents(out))
+        # 用正式大名/别名能对上的不重复添加
+        same = agents.ensure_agents_for(defaults, ("DeepSeek Harness", "Kai"))
+        self.assertEqual(len(same), 2)
+
 
 class GraphTests(unittest.TestCase):
     def _data(self, tmp: Path):
