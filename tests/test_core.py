@@ -336,6 +336,41 @@ class LayoutTests(unittest.TestCase):
             self.assertTrue(ok and "第一条" in txt)
             self.assertEqual(data.load_doc(area, "不存在.md"), (False, ""))
 
+    def test_agents_per_dir_and_persist(self):
+        tmp = tempfile.TemporaryDirectory()
+        old = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = tmp.name
+        try:
+            a, b = Path(tmp.name) / "公共区", Path(tmp.name) / "别人的资料"
+            cfg = config.load_config()
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg, a)], ["DeepSeek Harness", "WorkBuddy"])
+            # 给 a 单独设名单：只影响 a，不影响 b 和默认 agents
+            mine = [
+                {"name": "阿明", "aliases": ["阿明"], "color": "#1d4ed8"},
+                {"name": "小美", "aliases": ["小美"], "color": "#047857"},
+            ]
+            layout.set_agents_for(cfg, a, mine)
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg, a)], ["阿明", "小美"])
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg, b)], ["DeepSeek Harness", "WorkBuddy"])
+            self.assertEqual([x["name"] for x in cfg["agents"]], ["DeepSeek Harness", "WorkBuddy"])
+            config.save_config(cfg)
+            cfg2 = config.load_config()
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg2, a)], ["阿明", "小美"])
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg2, b)], ["DeepSeek Harness", "WorkBuddy"])
+            # 新建另一套资料写自己的名单，不串到已有目录
+            layout.set_agents_for(cfg2, b, [{"name": "成员A", "color": "#b45309"}, {"name": "成员B", "color": "#7c3aed"}])
+            config.save_config(cfg2)
+            cfg3 = config.load_config()
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg3, a)], ["阿明", "小美"])
+            self.assertEqual([x["name"] for x in layout.get_agents_for(cfg3, b)], ["成员A", "成员B"])
+            self.assertEqual(len(cfg3["agents_by_dir"]), 2)
+        finally:
+            if old is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = old
+            tmp.cleanup()
+
     def test_graph_pos_per_dir_and_persist(self):
         tmp = tempfile.TemporaryDirectory()
         old = os.environ.get("APPDATA")
@@ -377,9 +412,10 @@ class ThemeConfigTests(unittest.TestCase):
 
     def test_config_defaults(self):
         cfg = config.load_config()
-        for k in ("data_dir", "theme", "agents"):
+        for k in ("data_dir", "theme", "agents", "agents_by_dir"):
             self.assertIn(k, cfg)
         self.assertGreaterEqual(len(cfg["agents"]), 2)
+        self.assertIsInstance(cfg["agents_by_dir"], dict)
 
 
 class AgentTests(unittest.TestCase):

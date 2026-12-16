@@ -11,6 +11,8 @@ import math
 import os
 from pathlib import Path
 
+from . import agents as _agents
+
 BUILTINS = (
     ("board", "公告板"),
     ("registry", "登记表"),
@@ -112,6 +114,36 @@ def set_layout(cfg: dict, data_dir, views: list[dict]) -> dict:
         layouts = {}
         cfg["layouts"] = layouts
     layouts[_dir_key(data_dir)] = [dict(v) for v in views]
+    return cfg
+
+
+def dir_key(data_dir) -> str:
+    """数据目录在配置里的规范化键（大小写/斜杠/相对路径归一）。"""
+    return _dir_key(data_dir)
+
+
+def get_agents_for(cfg: dict, data_dir) -> list[dict]:
+    """某个数据目录自己的 agent 名单与配色；没单独存过就用默认 agents。"""
+    raw_map = cfg.get("agents_by_dir") if isinstance(cfg, dict) else None
+    if data_dir is not None and isinstance(raw_map, dict):
+        raw = raw_map.get(_dir_key(data_dir))
+        if isinstance(raw, list) and raw:
+            return _agents.normalize_agents(raw)
+    default = cfg.get("agents") if isinstance(cfg, dict) else None
+    return _agents.normalize_agents(default)
+
+
+def set_agents_for(cfg: dict, data_dir, agents_list: list[dict]) -> dict:
+    """保存某个数据目录自己的 agent 名单（目录为空时写默认 agents）。"""
+    cleaned = _agents.normalize_agents(agents_list)
+    if data_dir is None:
+        cfg["agents"] = cleaned
+        return cfg
+    raw_map = cfg.get("agents_by_dir")
+    if not isinstance(raw_map, dict):
+        raw_map = {}
+        cfg["agents_by_dir"] = raw_map
+    raw_map[_dir_key(data_dir)] = cleaned
     return cfg
 
 

@@ -1,7 +1,8 @@
 """Agent（协作者）及其配色。
 
-配置存在本机 config.json 的 agents 字段：
-    [ {"name": "DeepSeek Harness", "aliases": ["DSH", "阿深"], "color": "#1d4ed8"}, ... ]
+配置存在本机 config.json：
+    agents         默认名单：[ {"name": "DeepSeek Harness", "aliases": ["DSH", "阿深"], "color": "#1d4ed8"}, ... ]
+    agents_by_dir  按数据目录分开存自己的名单（layout.get_agents_for / set_agents_for）
 
 **name 写正式大名**（DeepSeek Harness / WorkBuddy）；DSH、Kai、阿深只是自称/简称，
 放在 aliases（匹配词）里，这样数据里写旧名或简称也照样认得出、上对色。

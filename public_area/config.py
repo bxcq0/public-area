@@ -5,7 +5,9 @@
     data_dir  数据目录（绝对路径）
     theme     auto / light / dark
     layouts   左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
-    agents    协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
+    agents    默认协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
+    agents_by_dir 按数据目录分开的 agent 名单与配色：
+              { "<目录路径>": [ {name, aliases, color}, ... ] }（没有就用默认 agents）
     graph_pos 关系图谱里手动拖过的节点位置，按数据目录分开：
               { "<目录路径>": { "<对话线 key>": [x, y] } }（0..1 归一化坐标）
 """
@@ -27,7 +29,14 @@ def config_path() -> Path:
 
 
 def _defaults() -> dict:
-    return {"data_dir": "", "theme": "auto", "layouts": {}, "agents": _agents.normalize_agents(None), "graph_pos": {}}
+    return {
+        "data_dir": "",
+        "theme": "auto",
+        "layouts": {},
+        "agents": _agents.normalize_agents(None),
+        "agents_by_dir": {},
+        "graph_pos": {},
+    }
 
 
 def load_config() -> dict:
@@ -44,6 +53,12 @@ def load_config() -> dict:
                 cfg["layouts"] = raw["layouts"]
             if isinstance(raw.get("agents"), list):
                 cfg["agents"] = _agents.normalize_agents(raw["agents"])
+            if isinstance(raw.get("agents_by_dir"), dict):
+                ab = {}
+                for k, v in raw["agents_by_dir"].items():
+                    if isinstance(k, str) and isinstance(v, list) and v:
+                        ab[k] = _agents.normalize_agents(v)
+                cfg["agents_by_dir"] = ab
             if isinstance(raw.get("graph_pos"), dict):
                 cfg["graph_pos"] = raw["graph_pos"]
     except (OSError, ValueError):
@@ -57,11 +72,18 @@ def save_config(cfg: dict) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         layouts = cfg.get("layouts")
         graph_pos = cfg.get("graph_pos")
+        ab_raw = cfg.get("agents_by_dir")
+        ab: dict = {}
+        if isinstance(ab_raw, dict):
+            for k, v in ab_raw.items():
+                if isinstance(k, str) and isinstance(v, list) and v:
+                    ab[k] = _agents.normalize_agents(v)
         out = {
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
             "layouts": layouts if isinstance(layouts, dict) else {},
             "agents": _agents.normalize_agents(cfg.get("agents")),
+            "agents_by_dir": ab,
             "graph_pos": graph_pos if isinstance(graph_pos, dict) else {},
         }
         p.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
