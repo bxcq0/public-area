@@ -1692,7 +1692,7 @@ class App:
         gb.pack(side="left")
         tk.Label(
             wrap,
-            text="关系图谱还在继续打磨，先默认关着。点按钮切换：打开后左侧出现「关系图谱」栏目（点 = 对话线，线 = 联系）；关着时不显示、也不在后台推导。",
+            text="关系图谱默认关闭，按需打开。打开后左侧出现「关系图谱」栏目（点 = 对话线，线 = 联系）；关着时不显示、也不在后台推导。",
             font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
         ).pack(fill="x", pady=(S(6), 0))
 
@@ -1714,7 +1714,7 @@ class App:
         swatch.pack(side="left")
         tk.Label(
             row,
-            text=pal.get("accent", "") + ("（默认橙色）" if not self.accent else "（自定义）"),
+            text=f"当前 {pal.get('accent', '')}" + ("（默认橙色）" if not self.accent else "（自定义）"),
             font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w",
         ).pack(side="left", padx=(S(8), 0))
         if self.accent:
@@ -1819,14 +1819,15 @@ class App:
             self.choose_dir()
 
     def _suggest_dir(self) -> Path:
-        if self.data_dir is not None and self.data_dir.is_dir():
-            return self.data_dir
-        if self.data_dir is not None and self.data_dir.parent.is_dir():
-            return self.data_dir.parent
-        if config.DEFAULT_SUGGEST.is_dir():
-            return config.DEFAULT_SUGGEST
-        if config.DEFAULT_SUGGEST.parent.is_dir():
-            return config.DEFAULT_SUGGEST.parent
+        """选文件夹对话框的起始目录：当前数据目录附近，否则「文档 / 桌面 / 主目录」。"""
+        if self.data_dir is not None:
+            if self.data_dir.is_dir():
+                return self.data_dir
+            if self.data_dir.parent.is_dir():
+                return self.data_dir.parent
+        for cand in (config.DEFAULT_SUGGEST, Path.home() / "Desktop", Path.home()):
+            if cand.is_dir():
+                return cand
         return Path.home()
 
     def choose_dir(self, initial=None) -> bool:

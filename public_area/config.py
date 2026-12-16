@@ -23,7 +23,8 @@ from . import agents as _agents
 from . import theme as _theme
 
 APP_DIR_NAME = "PublicArea"
-DEFAULT_SUGGEST = Path(r"D:\data\公共区")
+# 首次选文件夹对话框的默认落点（只作起点，不存在时回退到用户主目录）
+DEFAULT_SUGGEST = Path.home() / "Documents"
 
 
 def config_path() -> Path:
