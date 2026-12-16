@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 import time
 import traceback
@@ -14,10 +15,11 @@ import webbrowser
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import filedialog, font as tkfont, messagebox, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
 
 from . import __version__
-from . import config, data, layout, scaffold, theme
+from . import agents as agents_mod
+from . import config, data, graph as graph_mod, layout, scaffold, theme
 from .data import PublicData
 from .markdown import inline_tokens, parse_blocks
 
@@ -26,28 +28,9 @@ VIEW_INFO = {
     "registry": ("登记表", "每个话题：谁在管、做到哪、下一步、记录在哪"),
     "mail": ("信箱", "协作者之间的交接信，读完移到 已读\\ 存档"),
     "logs": ("日志", "每天做的事留一行流水，新的在上"),
+    "graph": ("关系图谱", "点 = 对话，线 = 联系；点节点看它负责什么，点线看两段对话之间聊了什么"),
 }
 POLL_MS = 1500
-
-
-def who_class(s: str) -> str:
-    s = (s or "").strip()
-    if s.startswith("DSH") or s.startswith("阿深"):
-        return "dsh"
-    if s[:3].lower() == "kai":
-        return "kai"
-    return "other"
-
-
-def board_class(title: str) -> str:
-    t = (title or "").strip()
-    if t.startswith("DSH") or t.startswith("阿深"):
-        return "dsh"
-    if t[:3].lower() == "kai":
-        return "kai"
-    if "共享" in t:
-        return "warn"
-    return "other"
 
 
 # --------------------------------------------------------------------------
@@ -333,6 +316,8 @@ class App:
         self.root = root
         self.args = args
         self.cfg = config.load_config()
+        self.agents: list[dict] = agents_mod.normalize_agents(self.cfg.get("agents"))
+        self.cfg["agents"] = [dict(a) for a in self.agents]
         self.theme_mode = self.cfg.get("theme", "auto")
         if self.theme_mode not in theme.THEME_MODES:
             self.theme_mode = "auto"
@@ -370,6 +355,16 @@ class App:
         self._add_box: tk.Frame | None = None
         self._add_entry: tk.Entry | None = None
         self._add_msg: tk.Label | None = None
+
+        # 关系图谱
+        self.graph_frame: tk.Frame | None = None
+        self.graph_canvas: tk.Canvas | None = None
+        self.graph_detail: tk.Frame | None = None
+        self.graph_detail_text: tk.Text | None = None
+        self._graph: graph_mod.Graph | None = None
+        self._graph_sel: tuple | None = None      # ("node", id) / ("edge", (a, b))
+        self._graph_nodes: list[tuple] = []       # (id, x, y, r) 屏幕坐标
+        self._graph_edges: list[tuple] = []       # (edge, x1, y1, x2, y2)
 
         self._build()
         self._style()
@@ -536,6 +531,16 @@ class App:
         self.root.bind("<Control-R>", lambda e: self.manual_refresh())
 
     def _on_wheel(self, e):
+        if self.settings_open:
+            cv = getattr(self, "_settings_canvas", None)
+            if cv is not None:
+                try:
+                    cv.yview_scroll(int(-e.delta / 120), "units")
+                except tk.TclError:
+                    pass
+            return
+        if self._graph_active():
+            return
         try:
             self.text.yview_scroll(int(-e.delta / 120), "units")
         except tk.TclError:
@@ -604,10 +609,17 @@ class App:
             lightcolor=[("pressed", pal["accent"]), ("active", pal["muted"])],
         )
 
+        if self.graph_frame is not None:
+            self.graph_frame.configure(bg=pal["panel"])
+        if self.graph_canvas is not None:
+            self.graph_canvas.configure(bg=pal["panel"])
+
         self._apply_tags()
         self._apply_titlebar(theme.resolve(self.theme_mode) == "dark")
         self._paint_sync()
         self._paint_settings_btn()
+        if self._graph_active():
+            self._draw_graph()
 
     def _paint_settings_btn(self):
         pal = self.pal
@@ -670,9 +682,121 @@ class App:
         T("log_time", font=f["mono_small"], foreground=pal["muted"], spacing1=S(8), spacing3=S(3))
         T("log_text", font=f["body"], foreground=pal["ink2"], spacing1=S(8), spacing3=S(3))
 
-        for cls in ("dsh", "kai", "warn", "other"):
-            T(f"badge_{cls}", font=f["small_bold"], foreground=pal[cls], background=pal[f"{cls}_soft"])
-            T(f"dot_{cls}", font=f["body"], foreground=pal[cls])
+        # Agent 配色：按 agents 配置动态生成标签（badge_ag0 / dot_ag0 …），
+        # 徽标底色是把 agent 颜色混进当前主题面板色得到的，深浅主题都协调。
+        dark = theme.resolve(self.theme_mode) == "dark"
+        for i, ag in enumerate(self.agents):
+            c = ag.get("color", "#475569")
+            fg = agents_mod.text_on(c, dark)
+            T(f"badge_ag{i}", font=f["small_bold"], foreground=fg, background=agents_mod.soft_bg(c, pal, dark))
+            T(f"dot_ag{i}", font=f["body"], foreground=fg)
+        T("badge_warn", font=f["small_bold"], foreground=pal["warn"], background=pal["warn_soft"])
+        T("dot_warn", font=f["body"], foreground=pal["warn"])
+        T("badge_other", font=f["small_bold"], foreground=pal["other"], background=pal["other_soft"])
+        T("dot_other", font=f["body"], foreground=pal["other"])
+
+    # ---------------- Agent 配色匹配 ----------------
+
+    def _agent_idx(self, text: str) -> int:
+        return agents_mod.agent_index_for(text, self.agents)
+
+    def _badge(self, text: str) -> str:
+        i = self._agent_idx(text)
+        return f"badge_ag{i}" if i >= 0 else "badge_other"
+
+    def _dot(self, text: str) -> str:
+        i = self._agent_idx(text)
+        return f"dot_ag{i}" if i >= 0 else "dot_other"
+
+    def _board_cls(self, title: str) -> str:
+        if "共享" in (title or ""):
+            return "warn"
+        i = self._agent_idx(title)
+        return f"ag{i}" if i >= 0 else "other"
+
+    def _agent_color(self, idx: int) -> str:
+        if 0 <= idx < len(self.agents):
+            return self.agents[idx].get("color", "#475569")
+        return self.pal["other"]
+
+    def _agent_name(self, idx: int) -> str:
+        if 0 <= idx < len(self.agents):
+            return self.agents[idx].get("name", "")
+        return "未匹配 agent"
+
+    def _save_agents(self):
+        self.agents = agents_mod.normalize_agents(self.agents)
+        self.cfg["agents"] = [dict(a) for a in self.agents]
+        config.save_config(self.cfg)
+
+    def _agents_changed(self, refresh_settings: bool = False):
+        """agent 名单/颜色变了：存配置、重配标签、刷新设置页或当前页面。"""
+        self._save_agents()
+        self._apply_tags()
+        if self.settings_open:
+            if refresh_settings:
+                self._refresh_settings()
+            elif self._graph_active():
+                self._draw_graph()
+        else:
+            self.render(keep_scroll=True)
+
+    def _pick_agent_color(self, i: int):
+        if not (0 <= i < len(self.agents)):
+            return
+        cur = self.agents[i].get("color", "#1d4ed8")
+        try:
+            _rgb, chosen = colorchooser.askcolor(color=cur, title="选择 Agent 颜色", parent=self.root)
+        except tk.TclError:
+            return
+        if not chosen:
+            return
+        self.agents[i]["color"] = agents_mod.normalize_color(chosen, cur)
+        self._agents_changed(refresh_settings=True)
+
+    def _rename_agent(self, i: int, text: str):
+        if not (0 <= i < len(self.agents)):
+            return
+        new = (text or "").strip()
+        old = self.agents[i].get("name", "")
+        if not new or new == old:
+            return
+        if any(j != i and a.get("name", "").lower() == new.lower() for j, a in enumerate(self.agents)):
+            return
+        ag = self.agents[i]
+        # 旧名字保留为匹配词，这样数据里还写着旧名字的地方照样认得出它
+        aliases = list(ag.get("aliases") or [])
+        if old and old.lower() not in {x.lower() for x in aliases}:
+            aliases.append(old)
+        ag["name"] = new
+        ag["aliases"] = aliases
+        self._agents_changed()
+
+    def _set_agent_aliases(self, i: int, text: str):
+        if not (0 <= i < len(self.agents)):
+            return
+        parts = [x.strip() for x in re.split(r"[,，、;；\s]+", text or "") if x.strip()]
+        name = self.agents[i].get("name", "")
+        if name and name.lower() not in {p.lower() for p in parts}:
+            parts.insert(0, name)
+        if parts == list(self.agents[i].get("aliases") or []):
+            return
+        self.agents[i]["aliases"] = parts
+        self._agents_changed()
+
+    def _add_agent(self):
+        self.agents.append({
+            "name": agents_mod.next_agent_name(self.agents),
+            "aliases": [],
+            "color": agents_mod.next_color(self.agents),
+        })
+        self._agents_changed(refresh_settings=True)
+
+    def _remove_agent(self, i: int):
+        if not (0 <= i < len(self.agents)) or len(self.agents) <= 1:
+            return
+        self.agents.pop(i)
+        self._agents_changed(refresh_settings=True)
 
     def _paint_sync(self):
         pal = self.pal
@@ -1010,6 +1134,7 @@ class App:
             self.settings_frame = tk.Frame(self.holder, highlightthickness=1, bd=0)
         self.card.pack_forget()
         self.settings_frame.pack(fill="both", expand=True)
+        self._settings_canvas = None
         self._refresh_settings()
         self._show_view_meta()
 
@@ -1031,13 +1156,62 @@ class App:
         if sf is None:
             return
         pal, f, S = self.pal, self.fonts, self.S
+        # 记住滚动位置（改 agent 颜色/新增后重建内容时不跳回顶部）
+        frac = 0.0
+        old_cv = getattr(self, "_settings_canvas", None)
+        try:
+            if old_cv is not None and old_cv.winfo_exists():
+                frac = old_cv.yview()[0]
+        except tk.TclError:
+            frac = 0.0
         sf.configure(bg=pal["panel"], highlightbackground=pal["line"], highlightcolor=pal["line"])
         for ch in sf.winfo_children():
             ch.destroy()
         self._add_var = None
 
-        wrap = tk.Frame(sf, bg=pal["panel"])
-        wrap.pack(fill="both", expand=True, padx=S(30), pady=(S(22), S(20)))
+        # 底栏固定在最下面（不随内容滚走）
+        foot = tk.Frame(sf, bg=pal["panel"])
+        foot.pack(side="bottom", fill="x", padx=S(30), pady=(S(8), S(14)))
+        tk.Label(
+            foot,
+            text=f"v{__version__} · 资料留在本地数据目录，不进代码仓库；除「新建」「添加新文档」外不改动文件",
+            font=f["small"],
+            fg=pal["muted"],
+            bg=pal["panel"],
+            anchor="w",
+        ).pack(side="left")
+        self._mk_btn(foot, "完成", self.close_settings, primary=True, padx=18, pady=5).pack(side="right")
+        tk.Frame(sf, bg=pal["line"], height=1).pack(side="bottom", fill="x")
+
+        # 中间可滚动区域
+        holder = tk.Frame(sf, bg=pal["panel"])
+        holder.pack(side="top", fill="both", expand=True, padx=(S(30), S(10)), pady=(S(16), 0))
+        cv = tk.Canvas(holder, bg=pal["panel"], highlightthickness=0, bd=0)
+        sb = ttk.Scrollbar(holder, orient="vertical", command=cv.yview, style="Area.Vertical.TScrollbar")
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        inner = tk.Frame(cv, bg=pal["panel"])
+        win = cv.create_window((0, 0), window=inner, anchor="nw")
+
+        def _on_inner(_e=None):
+            try:
+                cv.configure(scrollregion=cv.bbox("all"))
+            except tk.TclError:
+                pass
+
+        def _on_cv(e):
+            try:
+                cv.itemconfigure(win, width=e.width)
+            except tk.TclError:
+                pass
+
+        inner.bind("<Configure>", _on_inner)
+        cv.bind("<Configure>", _on_cv)
+        self._settings_canvas = cv
+
+        wrap = tk.Frame(inner, bg=pal["panel"])
+        wrap.pack(fill="x", padx=(0, S(20)), pady=(S(6), S(16)))
 
         def section(title, first=False):
             row = tk.Frame(wrap, bg=pal["panel"])
@@ -1072,6 +1246,19 @@ class App:
                 self._settings_row(rows_box, i, v)
             self._settings_add_form(wrap)
 
+        # ---- Agent 配色 ----
+        row = section("Agent 配色")
+        self._mk_btn(row, "＋ 新增 Agent", self._add_agent, padx=10, pady=3).pack(side="right")
+        tk.Label(
+            wrap,
+            text="每行：色块 · 名称 · 匹配词（逗号分隔）· 移除。公告板 / 登记表 / 信箱 / 日志的徽标和 ● 圆点、关系图谱的节点都按「开头那个词」匹配匹配词；点色块改颜色，改完立即生效。",
+            font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
+        ).pack(fill="x", pady=(0, S(6)))
+        agents_box = tk.Frame(wrap, bg=pal["panel"])
+        agents_box.pack(fill="x")
+        for i, ag in enumerate(self.agents):
+            self._agent_row(agents_box, i, ag)
+
         # ---- 外观 ----
         row = section("外观")
         for mode, label in (("auto", "自动"), ("light", "浅色"), ("dark", "深色")):
@@ -1083,18 +1270,14 @@ class App:
             b.pack(side="left", padx=(S(8), 0))
         tk.Label(wrap, text="主题「自动」= 跟随 Windows 应用深浅色。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(S(6), 0))
 
-        # ---- 底栏 ----
-        foot = tk.Frame(wrap, bg=pal["panel"])
-        foot.pack(fill="x", pady=(S(24), 0))
-        tk.Label(
-            foot,
-            text=f"v{__version__} · 资料留在本地数据目录，不进代码仓库；除「新建」「添加新文档」外不改动文件",
-            font=f["small"],
-            fg=pal["muted"],
-            bg=pal["panel"],
-            anchor="w",
-        ).pack(side="left")
-        self._mk_btn(foot, "完成", self.close_settings, primary=True, padx=18, pady=5).pack(side="right")
+        # 内容重建完后再恢复滚动位置
+        try:
+            self.root.update_idletasks()
+            cv.configure(scrollregion=cv.bbox("all"))
+            if frac:
+                cv.yview_moveto(frac)
+        except tk.TclError:
+            pass
 
     def _settings_row(self, parent, i: int, view: dict):
         pal, f, S = self.pal, self.fonts, self.S
@@ -1134,6 +1317,45 @@ class App:
         if view["kind"] == "doc":
             self._mk_btn(row, "移除", lambda: self._remove_view(i), padx=10, pady=2).pack(side="right")
             tk.Label(row, text=view["file"], font=f["small"], fg=pal["muted"], bg=pal["panel"]).pack(side="left", padx=(S(10), 0))
+
+    def _agent_row(self, parent, i: int, ag: dict):
+        pal, f, S = self.pal, self.fonts, self.S
+        row = tk.Frame(parent, bg=pal["panel"])
+        row.pack(fill="x", pady=S(3))
+
+        sw = FlatButton(row, "■", lambda idx=i: self._pick_agent_color(idx), self.fonts, padx=S(8), pady=S(2))
+        sw.style(pal["panel"], ag.get("color", "#475569"), pal["panel_hover"], pal["line"])
+        sw.pack(side="left")
+
+        name_var = tk.StringVar(value=ag.get("name", ""))
+        name_ent = tk.Entry(
+            row, textvariable=name_var, font=f["sub_bold"], width=13,
+            bg=pal["panel_hover"], fg=pal["ink"], insertbackground=pal["ink"],
+            relief="flat", highlightthickness=1, highlightbackground=pal["line"], highlightcolor=pal["accent"],
+        )
+        name_ent.pack(side="left", padx=(S(8), S(6)), ipady=S(3))
+
+        alias_var = tk.StringVar(value=", ".join(ag.get("aliases") or []))
+        alias_ent = tk.Entry(
+            row, textvariable=alias_var, font=f["sub"], width=34,
+            bg=pal["panel_hover"], fg=pal["ink2"], insertbackground=pal["ink"],
+            relief="flat", highlightthickness=1, highlightbackground=pal["line"], highlightcolor=pal["accent"],
+        )
+        alias_ent.pack(side="left", padx=(0, S(6)), ipady=S(3))
+
+        def commit_name(_e=None, idx=i, v=name_var):
+            self._rename_agent(idx, v.get())
+
+        def commit_alias(_e=None, idx=i, v=alias_var):
+            self._set_agent_aliases(idx, v.get())
+
+        name_ent.bind("<Return>", commit_name)
+        name_ent.bind("<FocusOut>", commit_name)
+        alias_ent.bind("<Return>", commit_alias)
+        alias_ent.bind("<FocusOut>", commit_alias)
+
+        if len(self.agents) > 1:
+            self._mk_btn(row, "移除", lambda idx=i: self._remove_agent(idx), padx=10, pady=2).pack(side="right")
 
     def _settings_add_form(self, parent):
         pal, f, S = self.pal, self.fonts, self.S
@@ -1438,6 +1660,7 @@ class App:
                 "registry": f"{len(d.topics)} 项",
                 "mail": f"{len(d.pending)} 待读",
                 "logs": f"{d.log_count} 条",
+                "graph": f"{len(d.topics)} 点",
             }
         for v in self.views:
             item = self.navs.get(layout.view_key(v))
@@ -1462,6 +1685,346 @@ class App:
         except Exception:
             traceback.print_exc()
         self.root.after(POLL_MS, self._poll)
+
+    # ---------------- 关系图谱 ----------------
+
+    def _graph_active(self) -> bool:
+        if getattr(self, "settings_open", False):
+            return False
+        v = self._view_by_key(getattr(self, "current", ""))
+        return bool(v and v.get("kind") == "graph")
+
+    def _ensure_graph_ui(self):
+        if self.graph_frame is not None:
+            return
+        pal = self.pal
+        self.graph_frame = tk.Frame(self.card, bg=pal["panel"])
+        self.graph_canvas = tk.Canvas(self.graph_frame, bg=pal["panel"], highlightthickness=0, bd=0)
+        self.graph_canvas.pack(side="left", fill="both", expand=True)
+        self.graph_canvas.bind("<Button-1>", self._graph_click)
+        self.graph_canvas.bind("<Motion>", self._graph_motion)
+        self.graph_canvas.bind("<Configure>", self._on_graph_configure)
+        self.graph_canvas.bind("<Leave>", lambda e: self.graph_canvas and self.graph_canvas.config(cursor="arrow"))
+
+    def _on_graph_configure(self, _e):
+        if self._graph_active():
+            self._draw_graph()
+
+    def _show_graph_ui(self, show: bool):
+        if show:
+            self._ensure_graph_ui()
+            self.text.grid_remove()
+            self.vbar.grid_remove()
+            self.graph_frame.grid(row=0, column=0, sticky="nsew")
+        else:
+            if self.graph_frame is not None:
+                self.graph_frame.grid_remove()
+            self.text.grid()
+            self.vbar.grid()
+
+    def _clear_graph_detail(self):
+        if self.graph_detail is not None:
+            try:
+                self.graph_detail.destroy()
+            except tk.TclError:
+                pass
+        self.graph_detail = None
+        self.graph_detail_text = None
+
+    def _close_graph_detail(self):
+        self._graph_sel = None
+        self._detail_key = None
+        self._clear_graph_detail()
+        if self._graph_active():
+            self._draw_graph()
+
+    def _draw_graph(self):
+        if not self._graph_active() or self.graph_canvas is None:
+            return
+        pal, f, S = self.pal, self.fonts, self.S
+        cv = self.graph_canvas
+        cv.delete("all")
+        self._graph_nodes = []
+        self._graph_edges = []
+        d = self.data
+        if d is None or self.error:
+            self._graph = None
+            self._clear_graph_detail()
+            w = cv.winfo_width() or S(500)
+            h = cv.winfo_height() or S(360)
+            cv.create_text(
+                w / 2, h / 2,
+                text="读取失败，暂时画不出图谱" if self.error else "还没有可显示的关系图谱",
+                font=f["body"], fill=pal["muted"], justify="center",
+            )
+            return
+
+        g = graph_mod.build_graph(d, self.agents)
+        self._graph = g
+        # 选中项若已不存在就清掉
+        if self._graph_sel:
+            kind, val = self._graph_sel
+            if kind == "node" and not (0 <= val < len(g.nodes)):
+                self._graph_sel = None
+            elif kind == "edge" and g.edge(val[0], val[1]) is None:
+                self._graph_sel = None
+
+        W = cv.winfo_width()
+        H = cv.winfo_height()
+        if W < 40:
+            W = S(520)
+        if H < 40:
+            H = S(380)
+
+        # 底部说明
+        cv.create_text(
+            S(16), H - S(12), anchor="sw",
+            text="点 = 对话   ·   线 = 联系   ·   点节点看它负责什么，点线看两段对话之间聊了什么",
+            font=f["small"], fill=pal["muted"],
+        )
+        # 左上角图例（只列出现在图里的 agent）
+        lx, ly = S(16), S(14)
+        used: list[int] = []
+        for n in g.nodes:
+            if n.agent >= 0 and n.agent not in used:
+                used.append(n.agent)
+        for ai in used:
+            c = self._agent_color(ai)
+            cv.create_oval(lx, ly, lx + S(9), ly + S(9), fill=c, outline=c)
+            t = cv.create_text(lx + S(13), ly + S(4), anchor="w", text=self._agent_name(ai), font=f["small"], fill=pal["ink2"])
+            bb = cv.bbox(t)
+            lx = (bb[2] if bb else lx + S(50)) + S(16)
+
+        if not g.nodes:
+            cv.create_text(
+                W / 2, H / 2,
+                text="登记表里还没有话题线\n在 登记表.md 里加一行话题，这里就会自动出现",
+                font=f["body"], fill=pal["muted"], justify="center",
+            )
+            self._sync_graph_detail()
+            return
+
+        pos = graph_mod.layout_positions(g)
+        padx = S(74)
+        top = S(56)
+        bottom = S(50)
+        x0, x1 = padx, max(padx + 10, W - padx)
+        y0, y1 = top, max(top + 10, H - bottom)
+        screen: dict[int, tuple[float, float]] = {}
+        for n in g.nodes:
+            nx, ny = pos.get(n.id, (0.5, 0.5))
+            screen[n.id] = (x0 + nx * (x1 - x0), y0 + ny * (y1 - y0))
+
+        dark = theme.resolve(self.theme_mode) == "dark"
+        # 先画线
+        for e in g.edges:
+            ax, ay = screen[e.a]
+            bx, by = screen[e.b]
+            sel = bool(self._graph_sel and self._graph_sel[0] == "edge" and tuple(self._graph_sel[1]) == (e.a, e.b))
+            color = pal["accent"] if sel else pal["line_strong"]
+            w = max(1, int(round(1.2 + min(e.weight, 8) * 0.45)))
+            cv.create_line(ax, ay, bx, by, fill=color, width=(w + 2 if sel else w), capstyle="round")
+            if e.weight >= 2:
+                cv.create_text(
+                    (ax + bx) / 2, (ay + by) / 2, text=str(e.weight),
+                    font=f["small_bold"], fill=(pal["accent"] if sel else pal["muted"]),
+                )
+            self._graph_edges.append((e, ax, ay, bx, by))
+        # 再画点
+        for n in g.nodes:
+            cx, cy = screen[n.id]
+            rad = S(19) + min(g.degree(n.id), 8) * S(2.2)
+            if n.agent >= 0:
+                c = self._agent_color(n.agent)
+                fill = agents_mod.node_bg(c, pal, dark)
+                outline = agents_mod.text_on(c, dark)
+            else:
+                fill = pal["other_soft"]
+                outline = pal["other"]
+            sel = bool(self._graph_sel and self._graph_sel[0] == "node" and self._graph_sel[1] == n.id)
+            if sel:
+                cv.create_oval(cx - rad - S(4), cy - rad - S(4), cx + rad + S(4), cy + rad + S(4), outline=pal["accent"], width=2)
+            cv.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill=fill, outline=outline, width=(3 if sel else 2))
+            shown = n.title if len(n.title) <= 14 else n.title[:13] + "…"
+            cv.create_text(cx, cy + rad + S(12), text=shown, font=f["sub_bold"], fill=pal["ink"], anchor="n")
+            self._graph_nodes.append((n.id, cx, cy, rad))
+
+        self._sync_graph_detail()
+
+    def _sync_graph_detail(self):
+        key = (self._graph_sel, id(self.pal), self.sig)
+        if getattr(self, "_detail_key", None) == key and (self.graph_detail is not None or self._graph_sel is None):
+            return
+        if self._graph_sel is None:
+            self._detail_key = key
+            self._clear_graph_detail()
+            return
+        self._detail_key = key
+        self._show_graph_detail()
+
+    def _show_graph_detail(self):
+        self._clear_graph_detail()
+        g = self._graph
+        sel = self._graph_sel
+        if g is None or not sel or self.graph_frame is None:
+            return
+        pal, f, S = self.pal, self.fonts, self.S
+        fr = tk.Frame(self.graph_frame, bg=pal["panel"], width=S(310), highlightthickness=1, highlightbackground=pal["line"])
+        fr.pack(side="right", fill="y")
+        fr.pack_propagate(False)
+        self.graph_detail = fr
+
+        kind, val = sel
+        counts: dict[str, int] = {}
+        if kind == "node":
+            n = g.nodes[val]
+            head_title = graph_mod.plain_inline(n.title)
+            agent_txt = self._agent_name(n.agent) if n.agent >= 0 else "未匹配 agent"
+            head_sub = f"{agent_txt} · 对话线 · 联系 {g.degree(n.id)} 条"
+        else:
+            e = g.edge(val[0], val[1])
+            if e is None:
+                return
+            head_title = f"{g.nodes[e.a].title}  ↔  {g.nodes[e.b].title}"
+            for it in e.items:
+                counts[it["kind"]] = counts.get(it["kind"], 0) + 1
+            detail = " · ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+            head_sub = f"两段对话之间聊了什么 · {e.weight} 条依据（{detail}）"
+
+        head = tk.Frame(fr, bg=pal["panel"])
+        head.pack(fill="x", padx=S(14), pady=(S(14), S(4)))
+        tl = tk.Label(head, text=head_title, font=f["sub_bold"], fg=pal["ink"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(232))
+        tl.pack(side="left", fill="x", expand=True)
+        close = tk.Label(head, text="✕", font=f["small_bold"], fg=pal["muted"], bg=pal["panel"], cursor="hand2", padx=S(4))
+        close.pack(side="right", anchor="n")
+        close.bind("<Button-1>", lambda e: self._close_graph_detail())
+        close.bind("<Enter>", lambda e: close.config(fg=pal["ink"]))
+        close.bind("<Leave>", lambda e: close.config(fg=pal["muted"]))
+
+        sub = tk.Label(fr, text=head_sub, font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(280))
+        sub.pack(fill="x", padx=S(14), pady=(0, S(8)))
+
+        body = tk.Frame(fr, bg=pal["panel"])
+        body.pack(fill="both", expand=True, padx=(S(12), S(4)), pady=(0, S(12)))
+        dtext = tk.Text(
+            body, wrap="word", relief="flat", bd=0, highlightthickness=0,
+            bg=pal["panel"], fg=pal["ink2"], font=f["body"], cursor="arrow",
+            padx=S(4), pady=S(2), spacing1=S(2), spacing3=S(3),
+            selectbackground=pal["sel"], selectforeground=pal["ink"],
+        )
+        sb = ttk.Scrollbar(body, orient="vertical", command=dtext.yview, style="Area.Vertical.TScrollbar")
+        dtext.configure(yscrollcommand=sb.set)
+        dtext.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.graph_detail_text = dtext
+
+        dtext.tag_configure("sec", font=f["small_bold"], foreground=pal["muted"], spacing1=S(10), spacing3=S(2))
+        dtext.tag_configure("val", font=f["body"], foreground=pal["ink"])
+        dtext.tag_configure("body", font=f["body"], foreground=pal["ink2"], lmargin1=S(4), lmargin2=S(4))
+        dtext.tag_configure("kind", font=f["small_bold"], foreground=pal["accent"])
+        dtext.tag_configure("item_t", font=f["bold"], foreground=pal["ink"])
+        dtext.tag_configure("meta", font=f["small"], foreground=pal["muted"])
+        dtext.tag_configure("div", font=f["small"], foreground=pal["line_strong"])
+
+        if kind == "node":
+            n = g.nodes[val]
+            clean = graph_mod.plain_inline
+            dtext.insert("end", "这条线在做什么\n", "sec")
+            dtext.insert("end", (clean(n.topic) or "—") + "\n", "val")
+            dtext.insert("end", "谁在管\n", "sec")
+            dtext.insert("end", (clean(n.owner) or "—") + "\n", "body")
+            dtext.insert("end", "目前状态\n", "sec")
+            dtext.insert("end", (clean(n.status) or "—") + "\n", "body")
+            dtext.insert("end", "下一步\n", "sec")
+            dtext.insert("end", (clean(n.next) or "—") + "\n", "body")
+            dtext.insert("end", "记录在哪\n", "sec")
+            dtext.insert("end", (clean(n.where) or "—") + "\n", "body")
+            dtext.insert("end", f"与其他线的联系（{g.degree(n.id)}）\n", "sec")
+            nbrs = g.neighbors(n.id)
+            if not nbrs:
+                dtext.insert("end", "暂时没有自动连到的线。\n", "meta")
+            for oid, e in nbrs:
+                last = next((it for it in e.items if it.get("kind") == "信"), None)
+                line = f"• {g.nodes[oid].title} —— {e.weight} 条依据"
+                if last:
+                    line += f"；最近一封信：{last.get('title', '')}"
+                dtext.insert("end", line + "\n", "body")
+        else:
+            e = g.edge(val[0], val[1])
+            if e is None:
+                return
+            first = True
+            for it in e.items:
+                if not first:
+                    dtext.insert("end", "─" * 24 + "\n", "div")
+                first = False
+                dtext.insert("end", f"【{it.get('kind', '')}】", "kind")
+                dtext.insert("end", graph_mod.plain_inline(it.get("title") or "（无标题）") + "\n", "item_t")
+                meta_parts = [x for x in (it.get("time"), it.get("meta")) if x]
+                if meta_parts:
+                    dtext.insert("end", "  ".join(meta_parts) + "\n", "meta")
+                dtext.insert("end", (it.get("body") or "").strip() + "\n", "body")
+        dtext.config(state="disabled")
+        dtext.bind("<MouseWheel>", self._on_detail_wheel)
+
+    def _on_detail_wheel(self, e):
+        if self.graph_detail_text is not None:
+            try:
+                self.graph_detail_text.yview_scroll(int(-e.delta / 120), "units")
+            except tk.TclError:
+                pass
+        return "break"
+
+    @staticmethod
+    def _dist_seg(px, py, x1, y1, x2, y2) -> float:
+        dx, dy = x2 - x1, y2 - y1
+        if dx == 0 and dy == 0:
+            return ((px - x1) ** 2 + (py - y1) ** 2) ** 0.5
+        t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)
+        t = max(0.0, min(1.0, t))
+        qx, qy = x1 + t * dx, y1 + t * dy
+        return ((px - qx) ** 2 + (py - qy) ** 2) ** 0.5
+
+    def _graph_click(self, e):
+        if not self._graph_active() or self._graph is None:
+            return
+        x, y = e.x, e.y
+        for nid, cx, cy, rad in self._graph_nodes:
+            if (x - cx) ** 2 + (y - cy) ** 2 <= (rad + self.S(5)) ** 2:
+                self._graph_sel = ("node", nid)
+                self._detail_key = None
+                self._draw_graph()
+                return
+        best, bd = None, 1e9
+        for ed, x1, y1, x2, y2 in self._graph_edges:
+            dd = self._dist_seg(x, y, x1, y1, x2, y2)
+            if dd < bd:
+                bd, best = dd, ed
+        if best is not None and bd <= max(self.S(8), 6):
+            self._graph_sel = ("edge", (best.a, best.b))
+            self._detail_key = None
+            self._draw_graph()
+            return
+        if self._graph_sel is not None:
+            self._graph_sel = None
+            self._detail_key = None
+            self._draw_graph()
+
+    def _graph_motion(self, e):
+        if not self._graph_active() or self.graph_canvas is None:
+            return
+        x, y = e.x, e.y
+        hit = False
+        for _nid, cx, cy, rad in self._graph_nodes:
+            if (x - cx) ** 2 + (y - cy) ** 2 <= (rad + self.S(5)) ** 2:
+                hit = True
+                break
+        if not hit:
+            for _ed, x1, y1, x2, y2 in self._graph_edges:
+                if self._dist_seg(x, y, x1, y1, x2, y2) <= max(self.S(8), 6):
+                    hit = True
+                    break
+        self.graph_canvas.config(cursor="hand2" if hit else "arrow")
 
     # ---------------- 渲染 ----------------
 
@@ -1489,6 +2052,13 @@ class App:
     def render(self, keep_scroll: bool = True):
         if self.settings_open:
             return
+        view = self._view_by_key(self.current)
+        if view is not None and view.get("kind") == "graph" and self.error is None:
+            self._show_graph_ui(True)
+            self._draw_graph()
+            return
+        if self.graph_frame is not None and self.graph_frame.winfo_ismapped():
+            self._show_graph_ui(False)
         t = self.text
         try:
             frac = t.yview()[0] if keep_scroll else 0.0
@@ -1584,7 +2154,7 @@ class App:
             w.nl()
             return
         for sec in d.sections:
-            cls = board_class(sec.title)
+            cls = self._board_cls(sec.title)
             w.ins("●  ", f"dot_{cls}")
             w.ins(sec.title, "h2")
             if sec.updated:
@@ -1611,7 +2181,7 @@ class App:
                 w.nl()
             w.inline(t.topic, ("h3",), bold="bold_h3")
             w.nl()
-            w.ins(" " + (t.owner or "—") + " ", f"badge_{who_class(t.owner)}")
+            w.ins(" " + (t.owner or "—") + " ", self._badge(t.owner))
             w.nl()
             for label, raw in zip(labels, (t.status, t.next, t.where)):
                 w.ins(label, "field_label")
@@ -1644,7 +2214,7 @@ class App:
                 lt = self.bind_letter(key)
                 w.ins("▾ " if opened else "▸ ", "arrow", lt)
                 direction = (l.sender or "?") + (" → " + l.receiver if l.receiver else "")
-                w.ins(" " + direction + " ", f"badge_{who_class(l.sender)}", lt)
+                w.ins(" " + direction + " ", self._badge(l.sender), lt)
                 w.ins(" ", lt)
                 w.inline(l.subject or "（无主题）", ("letter_subj", lt), bold="letter_subj_b")
                 w.ins("    " + l.time, "meta", lt)
@@ -1675,7 +2245,7 @@ class App:
                 w.ins(e.time, "log_time")
                 if e.who:
                     w.ins("  ")
-                    w.ins(" " + e.who + " ", f"badge_{who_class(e.who)}")
+                    w.ins(" " + e.who + " ", self._badge(e.who))
                 w.ins("  ")
                 w.inline(e.text, ("log_text",))
                 w.nl()

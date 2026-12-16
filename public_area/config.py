@@ -5,12 +5,15 @@
     data_dir  数据目录（绝对路径）
     theme     auto / light / dark
     layouts   左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
+    agents    协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
 """
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
+
+from . import agents as _agents
 
 APP_DIR_NAME = "PublicArea"
 DEFAULT_SUGGEST = Path(r"D:\data\公共区")
@@ -22,7 +25,7 @@ def config_path() -> Path:
 
 
 def _defaults() -> dict:
-    return {"data_dir": "", "theme": "auto", "layouts": {}}
+    return {"data_dir": "", "theme": "auto", "layouts": {}, "agents": _agents.normalize_agents(None)}
 
 
 def load_config() -> dict:
@@ -37,6 +40,8 @@ def load_config() -> dict:
                 cfg["theme"] = raw["theme"]
             if isinstance(raw.get("layouts"), dict):
                 cfg["layouts"] = raw["layouts"]
+            if isinstance(raw.get("agents"), list):
+                cfg["agents"] = _agents.normalize_agents(raw["agents"])
     except (OSError, ValueError):
         pass
     return cfg
@@ -51,6 +56,7 @@ def save_config(cfg: dict) -> None:
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
             "layouts": layouts if isinstance(layouts, dict) else {},
+            "agents": _agents.normalize_agents(cfg.get("agents")),
         }
         p.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:

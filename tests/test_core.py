@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from public_area import config, data, layout, markdown, scaffold, theme  # noqa: E402
+from public_area import agents, config, data, graph, layout, markdown, scaffold, theme  # noqa: E402
 
 
 class MarkdownTests(unittest.TestCase):
@@ -215,25 +215,26 @@ class ScaffoldTests(unittest.TestCase):
 class LayoutTests(unittest.TestCase):
     def test_default_views(self):
         vs = layout.default_views()
-        self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs"])
-        self.assertEqual([v["title"] for v in vs], ["公告板", "登记表", "信箱", "日志"])
-        self.assertEqual([layout.view_key(v) for v in vs], ["board", "registry", "mail", "logs"])
+        self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs", "graph"])
+        self.assertEqual([v["title"] for v in vs], ["公告板", "登记表", "信箱", "日志", "关系图谱"])
+        self.assertEqual([layout.view_key(v) for v in vs], ["board", "registry", "mail", "logs", "graph"])
 
     def test_move_view_boundaries(self):
         vs = layout.default_views()
         keys = lambda views: [layout.view_key(v) for v in views]
         # 把第 0 项拖到第 2 项之前（插入位置 2）→ 0 排到 1 后面
-        self.assertEqual(keys(layout.move_view(vs, 0, 2)), ["registry", "board", "mail", "logs"])
+        self.assertEqual(keys(layout.move_view(vs, 0, 2)), ["registry", "board", "mail", "logs", "graph"])
         # 拖到最前 / 最后
-        self.assertEqual(keys(layout.move_view(vs, 3, 0)), ["logs", "board", "registry", "mail"])
-        self.assertEqual(keys(layout.move_view(vs, 0, 4)), ["registry", "mail", "logs", "board"])
+        self.assertEqual(keys(layout.move_view(vs, 3, 0)), ["logs", "board", "registry", "mail", "graph"])
+        self.assertEqual(keys(layout.move_view(vs, 0, 4)), ["registry", "mail", "logs", "board", "graph"])
         # 拖回原处（紧挨自己前后）不改顺序
         self.assertEqual(keys(layout.move_view(vs, 1, 1)), keys(vs))
         self.assertEqual(keys(layout.move_view(vs, 1, 2)), keys(vs))
         # 越界不炸；不改原列表
         self.assertEqual(keys(layout.move_view(vs, 9, 0)), keys(vs))
-        self.assertEqual(keys(layout.move_view(vs, 0, 99)), ["registry", "mail", "logs", "board"])
-        self.assertEqual(keys(vs), ["board", "registry", "mail", "logs"])
+        self.assertEqual(keys(layout.move_view(vs, 6, 99)), keys(vs))
+        self.assertEqual(keys(layout.move_view(vs, 0, 99)), ["registry", "mail", "logs", "graph", "board"])
+        self.assertEqual(keys(vs), ["board", "registry", "mail", "logs", "graph"])
 
     def test_normalize_keeps_order_rename_doc_and_fills_missing(self):
         raw = [
@@ -248,14 +249,14 @@ class LayoutTests(unittest.TestCase):
         ]
         vs = layout.normalize_views(raw)
         self.assertEqual([(v["kind"], v["title"]) for v in vs[:3]], [("doc", "协议"), ("mail", "收件箱"), ("board", "公告板")])
-        self.assertEqual([v["kind"] for v in vs[3:]], ["registry", "logs"])
+        self.assertEqual([v["kind"] for v in vs[3:]], ["registry", "logs", "graph"])
         self.assertEqual(vs[0]["file"], "协议.md")
         self.assertEqual(layout.view_key(vs[0]), "doc:协议.md")
 
     def test_normalize_garbage_gives_defaults(self):
         for bad in (None, "x", 123, [], [1, 2], [{"kind": "doc", "file": "a\\b.md"}]):
             vs = layout.normalize_views(bad)
-            self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs"])
+            self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs", "graph"])
 
     def test_layout_per_dir_and_persist(self):
         tmp = tempfile.TemporaryDirectory()
@@ -274,10 +275,10 @@ class LayoutTests(unittest.TestCase):
 
             cfg2 = config.load_config()
             got_a = layout.get_layout(cfg2, a)
-            self.assertEqual([v["title"] for v in got_a], ["总览", "信箱", "登记表", "日志", "备忘"])
+            self.assertEqual([v["title"] for v in got_a], ["总览", "信箱", "登记表", "日志", "关系图谱", "备忘"])
             self.assertEqual(got_a[-1]["file"], "备忘.md")
             # 另一个目录不受影响，仍是默认
-            self.assertEqual([v["kind"] for v in layout.get_layout(cfg2, b)], ["board", "registry", "mail", "logs"])
+            self.assertEqual([v["kind"] for v in layout.get_layout(cfg2, b)], ["board", "registry", "mail", "logs", "graph"])
             # 重新保存（如只改主题）不会丢布局
             cfg2["theme"] = "dark"
             config.save_config(cfg2)
@@ -317,8 +318,153 @@ class ThemeConfigTests(unittest.TestCase):
 
     def test_config_defaults(self):
         cfg = config.load_config()
-        for k in ("data_dir", "theme"):
+        for k in ("data_dir", "theme", "agents"):
             self.assertIn(k, cfg)
+        self.assertGreaterEqual(len(cfg["agents"]), 2)
+
+
+class AgentTests(unittest.TestCase):
+    def test_defaults(self):
+        ags = agents.normalize_agents(None)
+        self.assertEqual([a["name"] for a in ags], ["DSH", "WorkBuddy"])
+        self.assertEqual(ags[0]["color"], "#1d4ed8")   # DSH 蓝
+        self.assertEqual(ags[1]["color"], "#047857")   # WorkBuddy 绿
+        self.assertIn("阿深", ags[0]["aliases"])
+        self.assertIn("Kai", ags[1]["aliases"])
+        self.assertEqual(agents.normalize_agents("坏数据")[0]["name"], "DSH")
+        self.assertEqual(agents.normalize_agents([])[0]["name"], "DSH")
+
+    def test_normalize_and_color(self):
+        self.assertEqual(agents.normalize_color("#ABC"), "#aabbcc")
+        self.assertEqual(agents.normalize_color("red", "#123456"), "#123456")
+        ags = agents.normalize_agents([
+            {"name": " A ", "aliases": "x, y", "color": "#fff"},
+            {"name": "A", "aliases": ["dup"]},          # 重名丢掉
+            {"name": "B", "aliases": [], "color": "bad"},  # 空 alias → 用名字；坏色 → 兜底
+            "bad",
+        ])
+        self.assertEqual([a["name"] for a in ags], ["A", "B"])
+        self.assertEqual(ags[0]["aliases"], ["x", "y"])
+        self.assertEqual(ags[1]["aliases"], ["B"])
+
+    def test_owner_matching_uses_leading_token(self):
+        ags = agents.normalize_agents(None)
+        self.assertEqual(agents.agent_index_for("Kai · 毕设对话", ags), 1)
+        self.assertEqual(agents.agent_index_for("Kai · **界面新对话**（阿深只排任务+验收）", ags), 1)  # 括号里提阿深不算
+        self.assertEqual(agents.agent_index_for("阿深（DSH）", ags), 0)
+        self.assertEqual(agents.agent_index_for("DSH", ags), 0)
+        self.assertEqual(agents.agent_index_for("Kai（界面对话）", ags), 1)
+        self.assertEqual(agents.agent_index_for("路人甲", ags), -1)
+        self.assertEqual(agents.agent_index_for("", ags), -1)
+
+    def test_blend_and_dark_text(self):
+        self.assertEqual(agents.blend("#ff0000", "#ffffff", 1.0), "#ff0000")
+        self.assertEqual(agents.blend("#ff0000", "#ffffff", 0.0), "#ffffff")
+        mid = agents.blend("#1d4ed8", "#fffdf9", 0.11)
+        self.assertTrue(mid.startswith("#") and len(mid) == 7)
+        dark = theme.DARK
+        soft = agents.soft_bg("#1d4ed8", dark, True)
+        self.assertNotEqual(soft, dark["panel"])
+        self.assertNotEqual(agents.text_on("#1d4ed8", True), "#1d4ed8")
+        self.assertEqual(agents.text_on("#1d4ed8", False), "#1d4ed8")
+
+    def test_next_color_and_name(self):
+        ags = agents.normalize_agents(None)
+        self.assertNotIn(agents.next_color(ags), {a["color"] for a in ags})
+        self.assertEqual(agents.next_agent_name(ags), "Agent1")
+        ags.append({"name": "Agent1", "aliases": ["Agent1"], "color": "#000000"})
+        self.assertEqual(agents.next_agent_name(ags), "Agent2")
+
+
+class GraphTests(unittest.TestCase):
+    def _data(self, tmp: Path):
+        area = tmp / "资料"
+        (area / "日志").mkdir(parents=True)
+        (area / "信箱" / "DSH").mkdir(parents=True)
+        (area / "信箱" / "Kai").mkdir(parents=True)
+        (area / "已读").mkdir()
+        (area / "公告板.md").write_text("# 资料 · 公告板\n\n## DSH\n- 在做：维护\n\n## Kai\n- 在做：写代码\n", encoding="utf-8")
+        (area / "登记表.md").write_text(
+            "# 资料 · 话题登记表\n\n| 话题 | 谁在管 | 状态 | 下一步 | 记录在哪 |\n|---|---|---|---|---|\n"
+            "| 毕设（文档 + 代码 + 硬件） | Kai · 毕设对话 | 串口通过 | 写综述 | `D:////x////毕业设计.md` |\n"
+            "| 每日委托（排今天的） | 阿深（DSH） | 今天排界面 | 明天再排 | `Obsidian\\每日委托\\` |\n"
+            "| 求职投递（实习对话） | Kai · 实习对话 | 投了 2 家 | 继续投 | `Obsidian\\主线.md` |\n"
+            "| 公共区界面 + GitHub（新开） | Kai · 界面对话 | v0.6 | 做图谱 | `D:////x////毕业设计.md` |\n",
+            encoding="utf-8",
+        )
+        # 1) 发信人带线名「毕设线」，信里没提别的线 → 连到收件方 DSH 的第一条线（每日委托）
+        (area / "信箱" / "DSH" / "2026-12-15-1500-串口.md").write_text(
+            "---\nfrom: Kai（毕设线）\nto: DSH\ntime: 2026-12-15 15:00\nsubject: 串口通过\n---\n\n串口点 5b 过了。\n",
+            encoding="utf-8",
+        )
+        # 2) DSH → Kai 谈界面 → 连到界面线 ↔ 每日委托
+        (area / "已读" / "2026-12-15-1600-界面.md").write_text(
+            "---\nfrom: DSH\nto: Kai\ntime: 2026-12-15 16:00\nsubject: 新任务：公共区界面\n---\n\n界面继续做。\n",
+            encoding="utf-8",
+        )
+        # 3) 一封信同时提到毕设和实习 → 两线直接相连
+        (area / "已读" / "2026-12-08-1554-分工.md").write_text(
+            "---\nfrom: Kai\nto: DSH\ntime: 2026-12-08 15:54\nsubject: 澄清分工\n---\n\n毕设与实习分开记。\n",
+            encoding="utf-8",
+        )
+        return data.load(area)
+
+    def test_build_graph_edges_and_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = self._data(Path(td))
+            g = graph.build_graph(d, agents.normalize_agents(None))
+            self.assertEqual([n.title for n in g.nodes], ["毕设", "每日委托", "求职投递", "公共区界面 + GitHub"])
+            self.assertEqual([n.agent for n in g.nodes], [1, 0, 1, 1])
+            e01 = g.edge(0, 1)
+            self.assertIsNotNone(e01)
+            self.assertTrue(any(it["kind"] == "信" and "串口" in it["title"] for it in e01.items))
+            # 界面线 ↔ 每日委托
+            e13 = g.edge(1, 3)
+            self.assertIsNotNone(e13)
+            self.assertTrue(any("界面" in it["title"] for it in e13.items))
+            # 毕设 ↔ 求职（同一封信里同时提到）
+            e02 = g.edge(0, 2)
+            self.assertIsNotNone(e02)
+            self.assertTrue(any("分工" in it["title"] for it in e02.items))
+            # 同记一处：毕设与界面 where 都指向同一文件
+            e03 = g.edge(0, 3)
+            self.assertIsNotNone(e03)
+            self.assertTrue(any(it["kind"] == "同记" for it in e03.items))
+            # 登记表互提：「每日委托」的状态里提到界面
+            self.assertTrue(any(it["kind"] == "登记表" for it in e13.items))
+            # 每条边都有依据；a < b
+            for e in g.edges:
+                self.assertLess(e.a, e.b)
+                self.assertGreater(e.weight, 0)
+                for it in e.items:
+                    for key in ("kind", "title", "meta", "body"):
+                        self.assertIn(key, it)
+            # 邻居 / 度数
+            self.assertIn(1, [nid for nid, _ in g.neighbors(0)])
+            self.assertGreaterEqual(g.degree(1), 2)
+            # 没有写入数据目录里的额外文件
+            self.assertFalse(any(p.name in ("graph.json", "关系.md") for p in d.src.iterdir()))
+
+    def test_layout_positions_deterministic_and_in_range(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = self._data(Path(td))
+            g = graph.build_graph(d, agents.normalize_agents(None))
+            p1 = graph.layout_positions(g)
+            p2 = graph.layout_positions(g)
+            self.assertEqual(p1, p2)
+            self.assertEqual(set(p1), {n.id for n in g.nodes})
+            for x, y in p1.values():
+                self.assertTrue(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0)
+            self.assertEqual(len(set(p1.values())), len(g.nodes))
+            empty = graph.Graph()
+            self.assertEqual(graph.layout_positions(empty), {})
+
+    def test_short_title_and_blocks_text(self):
+        self.assertEqual(graph.short_title("毕设（文档 + 代码）"), "毕设")
+        self.assertEqual(graph.short_title("公共区界面 + GitHub（12-15 新开）"), "公共区界面 + GitHub")
+        txt = graph.blocks_text([{"type": "p", "text": "段落"}, {"type": "ul", "items": ["甲", "乙"]}])
+        self.assertIn("段落", txt)
+        self.assertIn("• 甲", txt)
 
 
 if __name__ == "__main__":

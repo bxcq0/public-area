@@ -15,6 +15,7 @@ BUILTINS = (
     ("registry", "登记表"),
     ("mail", "信箱"),
     ("logs", "日志"),
+    ("graph", "关系图谱"),
 )
 DEFAULT_TITLES = dict(BUILTINS)
 BUILTIN_KINDS = tuple(DEFAULT_TITLES)
