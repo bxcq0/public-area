@@ -326,13 +326,22 @@ class ThemeConfigTests(unittest.TestCase):
 class AgentTests(unittest.TestCase):
     def test_defaults(self):
         ags = agents.normalize_agents(None)
-        self.assertEqual([a["name"] for a in ags], ["DSH", "WorkBuddy"])
-        self.assertEqual(ags[0]["color"], "#1d4ed8")   # DSH 蓝
+        # 正式大名：DeepSeek Harness / WorkBuddy；DSH、阿深、Kai 只是匹配词（自称/简称）
+        self.assertEqual([a["name"] for a in ags], ["DeepSeek Harness", "WorkBuddy"])
+        self.assertEqual(ags[0]["color"], "#1d4ed8")   # DeepSeek Harness 蓝
         self.assertEqual(ags[1]["color"], "#047857")   # WorkBuddy 绿
+        self.assertIn("DSH", ags[0]["aliases"])
         self.assertIn("阿深", ags[0]["aliases"])
         self.assertIn("Kai", ags[1]["aliases"])
-        self.assertEqual(agents.normalize_agents("坏数据")[0]["name"], "DSH")
-        self.assertEqual(agents.normalize_agents([])[0]["name"], "DSH")
+        self.assertEqual(agents.normalize_agents("坏数据")[0]["name"], "DeepSeek Harness")
+        self.assertEqual(agents.normalize_agents([])[0]["name"], "DeepSeek Harness")
+
+    def test_legacy_name_migrates(self):
+        ags = agents.normalize_agents([{"name": "DSH", "aliases": ["阿深"], "color": "#1d4ed8"}])
+        self.assertEqual(ags[0]["name"], "DeepSeek Harness")
+        self.assertEqual(ags[0]["color"], "#1d4ed8")
+        self.assertIn("DSH", ags[0]["aliases"])
+        self.assertIn("阿深", ags[0]["aliases"])
 
     def test_normalize_and_color(self):
         self.assertEqual(agents.normalize_color("#ABC"), "#aabbcc")
@@ -353,6 +362,10 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agents.agent_index_for("Kai · **界面新对话**（阿深只排任务+验收）", ags), 1)  # 括号里提阿深不算
         self.assertEqual(agents.agent_index_for("阿深（DSH）", ags), 0)
         self.assertEqual(agents.agent_index_for("DSH", ags), 0)
+        self.assertEqual(agents.agent_index_for("DeepSeek Harness", ags), 0)
+        self.assertEqual(agents.agent_index_for("DeepSeek Harness · 每日委托", ags), 0)
+        self.assertEqual(agents.agent_index_for("WorkBuddy · 毕设对话", ags), 1)
+        self.assertEqual(agents.agent_index_for("WorkBuddy", ags), 1)
         self.assertEqual(agents.agent_index_for("Kai（界面对话）", ags), 1)
         self.assertEqual(agents.agent_index_for("路人甲", ags), -1)
         self.assertEqual(agents.agent_index_for("", ags), -1)
@@ -365,6 +378,7 @@ class AgentTests(unittest.TestCase):
         dark = theme.DARK
         soft = agents.soft_bg("#1d4ed8", dark, True)
         self.assertNotEqual(soft, dark["panel"])
+        self.assertNotEqual(agents.node_bg("#1d4ed8", dark, True), soft)  # 图谱节点底比徽标底更实
         self.assertNotEqual(agents.text_on("#1d4ed8", True), "#1d4ed8")
         self.assertEqual(agents.text_on("#1d4ed8", False), "#1d4ed8")
 
@@ -383,56 +397,74 @@ class GraphTests(unittest.TestCase):
         (area / "信箱" / "DSH").mkdir(parents=True)
         (area / "信箱" / "Kai").mkdir(parents=True)
         (area / "已读").mkdir()
-        (area / "公告板.md").write_text("# 资料 · 公告板\n\n## DSH\n- 在做：维护\n\n## Kai\n- 在做：写代码\n", encoding="utf-8")
+        (area / "公告板.md").write_text(
+            "# 资料 · 公告板\n\n## DeepSeek Harness\n- 在做：维护\n\n## WorkBuddy\n- 在做：写代码\n",
+            encoding="utf-8",
+        )
         (area / "登记表.md").write_text(
             "# 资料 · 话题登记表\n\n| 话题 | 谁在管 | 状态 | 下一步 | 记录在哪 |\n|---|---|---|---|---|\n"
-            "| 毕设（文档 + 代码 + 硬件） | Kai · 毕设对话 | 串口通过 | 写综述 | `D:////x////毕业设计.md` |\n"
-            "| 每日委托（排今天的） | 阿深（DSH） | 今天排界面 | 明天再排 | `Obsidian\\每日委托\\` |\n"
-            "| 求职投递（实习对话） | Kai · 实习对话 | 投了 2 家 | 继续投 | `Obsidian\\主线.md` |\n"
-            "| 公共区界面 + GitHub（新开） | Kai · 界面对话 | v0.6 | 做图谱 | `D:////x////毕业设计.md` |\n",
+            "| 毕设（文档 + 代码 + 硬件） | WorkBuddy · 毕设对话 | 串口通过 | 写综述 | `D:////x////毕业设计.md` |\n"
+            "| 每日委托（排今天的） | DeepSeek Harness | 今天排界面 | 明天再排 | `Obsidian\\每日委托\\` |\n"
+            "| 求职投递（实习对话） | WorkBuddy · 实习对话 | 投了 2 家 | 继续投 | `Obsidian\\主线.md` |\n"
+            "| 公共区界面 + GitHub（新开） | WorkBuddy · 界面对话 | 点=毕设/求职投递/每日委托/公共区界面/Linux 学习线 | 做图谱 | `D:////x////public-area////` |\n"
+            "| 公共区维护（协议/表格本身） | DeepSeek Harness | 正常运行 | — | 本目录 `协议.md` |\n"
+            "| Linux 学习线（12-15 新开） | WorkBuddy · Linux 对话 | WSL 装好 | chmod | `D:////x////毕业设计.md` |\n",
             encoding="utf-8",
         )
-        # 1) 发信人带线名「毕设线」，信里没提别的线 → 连到收件方 DSH 的第一条线（每日委托）
+        # 1) 发信人带线名「毕设线」，主题没提别的线 → 连到收信 agent 的主线（每日委托）
         (area / "信箱" / "DSH" / "2026-12-15-1500-串口.md").write_text(
-            "---\nfrom: Kai（毕设线）\nto: DSH\ntime: 2026-12-15 15:00\nsubject: 串口通过\n---\n\n串口点 5b 过了。\n",
+            "---\nfrom: WorkBuddy（毕设线）\nto: DeepSeek Harness\ntime: 2026-12-15 15:00\nsubject: 串口通过\n---\n\n串口点 5b 过了。\n",
             encoding="utf-8",
         )
-        # 2) DSH → Kai 谈界面 → 连到界面线 ↔ 每日委托
+        # 2) DSH → Kai 主题点名「公共区界面」→ 界面线 ↔ 每日委托
         (area / "已读" / "2026-12-15-1600-界面.md").write_text(
             "---\nfrom: DSH\nto: Kai\ntime: 2026-12-15 16:00\nsubject: 新任务：公共区界面\n---\n\n界面继续做。\n",
             encoding="utf-8",
         )
-        # 3) 一封信同时提到毕设和实习 → 两线直接相连
+        # 3) 一封信主题里同时点名毕设和实习 → 两条线直接相连
         (area / "已读" / "2026-12-08-1554-分工.md").write_text(
-            "---\nfrom: Kai\nto: DSH\ntime: 2026-12-08 15:54\nsubject: 澄清分工\n---\n\n毕设与实习分开记。\n",
+            "---\nfrom: Kai\nto: DSH\ntime: 2026-12-08 15:54\nsubject: 澄清分工：毕设与实习分开记\n---\n\n毕设与实习分开记。\n",
+            encoding="utf-8",
+        )
+        # 4) 界面线的长状态信：正文里反复出现毕设/求职/每日委托，也只按主题算，不拉出杂线
+        (area / "已读" / "2026-12-15-1620-界面进展.md").write_text(
+            "---\nfrom: Kai（界面对话）\nto: DSH\ntime: 2026-12-15 16:20\nsubject: 界面 v0.6 进展\n---\n\n"
+            "登记表里的线：毕设、求职投递、每日委托、公共区界面；毕设的进度另记；求职投递另记；每日委托另记；毕设与求职投递都要同步。\n",
             encoding="utf-8",
         )
         return data.load(area)
 
-    def test_build_graph_edges_and_evidence(self):
+    def test_build_graph_nodes_edges_and_evidence(self):
         with tempfile.TemporaryDirectory() as td:
             d = self._data(Path(td))
             g = graph.build_graph(d, agents.normalize_agents(None))
-            self.assertEqual([n.title for n in g.nodes], ["毕设", "每日委托", "求职投递", "公共区界面 + GitHub"])
-            self.assertEqual([n.agent for n in g.nodes], [1, 0, 1, 1])
+            # 公共区维护与每日委托都只写 agent（同一主线）→ 合并，不单独成点
+            self.assertEqual(
+                [n.title for n in g.nodes],
+                ["毕设", "每日委托", "求职投递", "公共区界面 + GitHub", "Linux 学习线"],
+            )
+            self.assertEqual([n.agent for n in g.nodes], [1, 0, 1, 1, 1])
+            self.assertEqual(len(g.nodes), 5)
+            # 毕设 ↔ 每日委托（发信人线名 + 兜底）
             e01 = g.edge(0, 1)
             self.assertIsNotNone(e01)
             self.assertTrue(any(it["kind"] == "信" and "串口" in it["title"] for it in e01.items))
-            # 界面线 ↔ 每日委托
+            # 界面 ↔ 每日委托：两封信（DSH 派任务 + 界面进展兜底），不因长状态/长正文连到别人
             e13 = g.edge(1, 3)
             self.assertIsNotNone(e13)
-            self.assertTrue(any("界面" in it["title"] for it in e13.items))
-            # 毕设 ↔ 求职（同一封信里同时提到）
+            self.assertEqual(e13.weight, 2)
+            self.assertTrue(all(it["kind"] == "信" for it in e13.items))
+            self.assertIsNone(g.edge(0, 3))   # 界面↔毕设：正文里提了毕设也不算
+            self.assertIsNone(g.edge(2, 3))   # 界面↔求职：正文/状态里提了也不算
+            # 毕设 ↔ 求职（主题同时点名）
             e02 = g.edge(0, 2)
             self.assertIsNotNone(e02)
             self.assertTrue(any("分工" in it["title"] for it in e02.items))
-            # 同记一处：毕设与界面 where 都指向同一文件
-            e03 = g.edge(0, 3)
-            self.assertIsNotNone(e03)
-            self.assertTrue(any(it["kind"] == "同记" for it in e03.items))
-            # 登记表互提：「每日委托」的状态里提到界面
-            self.assertTrue(any(it["kind"] == "登记表" for it in e13.items))
-            # 每条边都有依据；a < b
+            # 同记一处：毕设与 Linux 学习线的记录路径指向同一文件
+            e04 = g.edge(0, 4)
+            self.assertIsNotNone(e04)
+            self.assertTrue(any(it["kind"] == "同记" for it in e04.items))
+            # 每条边都有依据；a < b；都有 weight
             for e in g.edges:
                 self.assertLess(e.a, e.b)
                 self.assertGreater(e.weight, 0)
@@ -441,7 +473,7 @@ class GraphTests(unittest.TestCase):
                         self.assertIn(key, it)
             # 邻居 / 度数
             self.assertIn(1, [nid for nid, _ in g.neighbors(0)])
-            self.assertGreaterEqual(g.degree(1), 2)
+            self.assertEqual(g.degree(1), 2)
             # 没有写入数据目录里的额外文件
             self.assertFalse(any(p.name in ("graph.json", "关系.md") for p in d.src.iterdir()))
 
@@ -456,6 +488,10 @@ class GraphTests(unittest.TestCase):
             for x, y in p1.values():
                 self.assertTrue(0.0 <= x <= 1.0 and 0.0 <= y <= 1.0)
             self.assertEqual(len(set(p1.values())), len(g.nodes))
+            # 拉满画布：至少有一个点在 0.14 附近、一个在 0.86 附近
+            xs = [x for x, _ in p1.values()]
+            self.assertLessEqual(min(xs), 0.16)
+            self.assertGreaterEqual(max(xs), 0.84)
             empty = graph.Graph()
             self.assertEqual(graph.layout_positions(empty), {})
 

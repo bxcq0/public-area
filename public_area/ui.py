@@ -411,12 +411,13 @@ class App:
             "small_bold": F(8, True),
             "sub": F(9),
             "sub_bold": F(9, True),
-            "h1": F(16, True),
-            "h2": F(13, True),
-            "h3": F(11, True),
-            "bold_h1": F(16, True),
-            "bold_h2": F(13, True),
-            "bold_h3": F(11, True),
+            "h1": F(18, True),
+            "h2": F(14, True),
+            "h3": F(13, True),
+            "bold_h1": F(18, True),
+            "bold_h2": F(14, True),
+            "bold_h3": F(13, True),
+            "board_sec": F(17, True),
             "nav": F(10, True),
             "brand_mark": F(16, True),
             "mono": F(9, family=mono),
@@ -654,7 +655,7 @@ class App:
                     f"h{lvl}{suff}",
                     font=f[fk],
                     foreground=pal["ink"],
-                    spacing1=S(4 if lvl == 1 else (15 if lvl == 2 else 11)),
+                    spacing1=S(8 if lvl == 1 else (22 if lvl == 2 else 15)),
                     spacing3=S(6),
                     lmargin1=ind,
                     lmargin2=ind,
@@ -690,6 +691,12 @@ class App:
             fg = agents_mod.text_on(c, dark)
             T(f"badge_ag{i}", font=f["small_bold"], foreground=fg, background=agents_mod.soft_bg(c, pal, dark))
             T(f"dot_ag{i}", font=f["body"], foreground=fg)
+            # 公告板小节标题：名字本身也用 agent 的颜色，字号最大
+            T(f"bh_ag{i}", font=f["board_sec"], foreground=fg, spacing1=S(26), spacing3=S(2))
+        T("bh_warn", font=f["board_sec"], foreground=pal["warn"], spacing1=S(26), spacing3=S(2))
+        T("bh_plain", font=f["board_sec"], foreground=pal["ink"], spacing1=S(26), spacing3=S(2))
+        T("board_meta", font=f["small"], foreground=pal["muted"], spacing1=S(2), spacing3=S(9), lmargin1=S(19), lmargin2=S(19))
+        T("board_div", font=f["small"], foreground=pal["line"], spacing1=S(6), spacing3=S(2), lmargin1=S(19), lmargin2=S(19))
         T("badge_warn", font=f["small_bold"], foreground=pal["warn"], background=pal["warn_soft"])
         T("dot_warn", font=f["body"], foreground=pal["warn"])
         T("badge_other", font=f["small_bold"], foreground=pal["other"], background=pal["other_soft"])
@@ -723,6 +730,13 @@ class App:
         if 0 <= idx < len(self.agents):
             return self.agents[idx].get("name", "")
         return "未匹配 agent"
+
+    def _agent_fg(self, idx: int) -> str:
+        """名字文字用的颜色（深色主题下自动提亮）。"""
+        if 0 <= idx < len(self.agents):
+            c = self.agents[idx].get("color", "#475569")
+            return agents_mod.text_on(c, theme.resolve(self.theme_mode) == "dark")
+        return self.pal["other"]
 
     def _save_agents(self):
         self.agents = agents_mod.normalize_agents(self.agents)
@@ -1251,7 +1265,7 @@ class App:
         self._mk_btn(row, "＋ 新增 Agent", self._add_agent, padx=10, pady=3).pack(side="right")
         tk.Label(
             wrap,
-            text="每行：色块 · 名称 · 匹配词（逗号分隔）· 移除。公告板 / 登记表 / 信箱 / 日志的徽标和 ● 圆点、关系图谱的节点都按「开头那个词」匹配匹配词；点色块改颜色，改完立即生效。",
+            text="每行：色块 · 正式大名 · 匹配词（逗号分隔）· 移除。名称写正式大名（DeepSeek Harness / WorkBuddy）；DSH、Kai、阿深是自称或简称，放匹配词里就行。公告板 / 登记表 / 信箱 / 日志按「开头的身份词」认人，名字和关系图谱节点都跟着用这个颜色；点色块改颜色，改完立即生效。",
             font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
         ).pack(fill="x", pady=(0, S(6)))
         agents_box = tk.Frame(wrap, bg=pal["panel"])
@@ -1329,8 +1343,8 @@ class App:
 
         name_var = tk.StringVar(value=ag.get("name", ""))
         name_ent = tk.Entry(
-            row, textvariable=name_var, font=f["sub_bold"], width=13,
-            bg=pal["panel_hover"], fg=pal["ink"], insertbackground=pal["ink"],
+            row, textvariable=name_var, font=f["sub_bold"], width=18,
+            bg=pal["panel_hover"], fg=agents_mod.text_on(ag.get("color", "#475569"), theme.resolve(self.theme_mode) == "dark"), insertbackground=pal["ink"],
             relief="flat", highlightthickness=1, highlightbackground=pal["line"], highlightcolor=pal["accent"],
         )
         name_ent.pack(side="left", padx=(S(8), S(6)), ipady=S(3))
@@ -1660,7 +1674,7 @@ class App:
                 "registry": f"{len(d.topics)} 项",
                 "mail": f"{len(d.pending)} 待读",
                 "logs": f"{d.log_count} 条",
-                "graph": f"{len(d.topics)} 点",
+                "graph": f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点",
             }
         for v in self.views:
             item = self.navs.get(layout.view_key(v))
@@ -1776,24 +1790,18 @@ class App:
         if H < 40:
             H = S(380)
 
-        # 底部说明
-        cv.create_text(
-            S(16), H - S(12), anchor="sw",
-            text="点 = 对话   ·   线 = 联系   ·   点节点看它负责什么，点线看两段对话之间聊了什么",
-            font=f["small"], fill=pal["muted"],
-        )
-        # 左上角图例（只列出现在图里的 agent）
+        # 左上角图例（只列出现在图里的 agent；名字用正式大名并上色）
         lx, ly = S(16), S(14)
-        used: list[int] = []
-        for n in g.nodes:
-            if n.agent >= 0 and n.agent not in used:
-                used.append(n.agent)
+        used = sorted({n.agent for n in g.nodes if n.agent >= 0})
         for ai in used:
             c = self._agent_color(ai)
             cv.create_oval(lx, ly, lx + S(9), ly + S(9), fill=c, outline=c)
-            t = cv.create_text(lx + S(13), ly + S(4), anchor="w", text=self._agent_name(ai), font=f["small"], fill=pal["ink2"])
+            t = cv.create_text(
+                lx + S(13), ly + S(4), anchor="w", text=self._agent_name(ai),
+                font=f["small_bold"], fill=self._agent_fg(ai),
+            )
             bb = cv.bbox(t)
-            lx = (bb[2] if bb else lx + S(50)) + S(16)
+            lx = (bb[2] if bb else lx + S(50)) + S(18)
 
         if not g.nodes:
             cv.create_text(
@@ -1816,7 +1824,17 @@ class App:
             screen[n.id] = (x0 + nx * (x1 - x0), y0 + ny * (y1 - y0))
 
         dark = theme.resolve(self.theme_mode) == "dark"
+
+        def chip(txt: str, fill: str, font) -> int:
+            """带面板底色的小标签：压在线上也不花。"""
+            bb = cv.bbox(txt)
+            if bb:
+                bg = cv.create_rectangle(bb[0] - S(5), bb[1] - S(1), bb[2] + S(5), bb[3] + S(1), fill=pal["panel"], outline="")
+                cv.tag_lower(bg, txt)
+            return txt
+
         # 先画线
+        weights: list[tuple[int, str, bool]] = []
         for e in g.edges:
             ax, ay = screen[e.a]
             bx, by = screen[e.b]
@@ -1825,11 +1843,14 @@ class App:
             w = max(1, int(round(1.2 + min(e.weight, 8) * 0.45)))
             cv.create_line(ax, ay, bx, by, fill=color, width=(w + 2 if sel else w), capstyle="round")
             if e.weight >= 2:
-                cv.create_text(
+                wt = cv.create_text(
                     (ax + bx) / 2, (ay + by) / 2, text=str(e.weight),
                     font=f["small_bold"], fill=(pal["accent"] if sel else pal["muted"]),
                 )
+                weights.append((wt, "", sel))
             self._graph_edges.append((e, ax, ay, bx, by))
+        for wt, _x, _sel in weights:
+            chip(wt, pal["panel"], f["small_bold"])
         # 再画点
         for n in g.nodes:
             cx, cy = screen[n.id]
@@ -1838,15 +1859,18 @@ class App:
                 c = self._agent_color(n.agent)
                 fill = agents_mod.node_bg(c, pal, dark)
                 outline = agents_mod.text_on(c, dark)
+                label_fg = self._agent_fg(n.agent)
             else:
                 fill = pal["other_soft"]
                 outline = pal["other"]
+                label_fg = pal["other"]
             sel = bool(self._graph_sel and self._graph_sel[0] == "node" and self._graph_sel[1] == n.id)
             if sel:
                 cv.create_oval(cx - rad - S(4), cy - rad - S(4), cx + rad + S(4), cy + rad + S(4), outline=pal["accent"], width=2)
             cv.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill=fill, outline=outline, width=(3 if sel else 2))
-            shown = n.title if len(n.title) <= 14 else n.title[:13] + "…"
-            cv.create_text(cx, cy + rad + S(12), text=shown, font=f["sub_bold"], fill=pal["ink"], anchor="n")
+            shown = n.title if len(n.title) <= 15 else n.title[:14] + "…"
+            txt = cv.create_text(cx, cy + rad + S(13), text=shown, font=f["sub_bold"], fill=label_fg, anchor="n")
+            chip(txt, pal["panel"], f["sub_bold"])
             self._graph_nodes.append((n.id, cx, cy, rad))
 
         self._sync_graph_detail()
@@ -1901,7 +1925,12 @@ class App:
         close.bind("<Enter>", lambda e: close.config(fg=pal["ink"]))
         close.bind("<Leave>", lambda e: close.config(fg=pal["muted"]))
 
-        sub = tk.Label(fr, text=head_sub, font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(280))
+        sub_fg = pal["muted"]
+        if kind == "node":
+            n0 = g.nodes[val]
+            if n0.agent >= 0:
+                sub_fg = self._agent_fg(n0.agent)
+        sub = tk.Label(fr, text=head_sub, font=f["small_bold"], fg=sub_fg, bg=pal["panel"], anchor="w", justify="left", wraplength=S(280))
         sub.pack(fill="x", padx=S(14), pady=(0, S(8)))
 
         body = tk.Frame(fr, bg=pal["panel"])
@@ -2153,14 +2182,34 @@ class App:
             w.ins("公告板还是空的。", "para")
             w.nl()
             return
-        for sec in d.sections:
-            cls = self._board_cls(sec.title)
-            w.ins("●  ", f"dot_{cls}")
-            w.ins(sec.title, "h2")
-            if sec.updated:
-                w.ins("    最后更新 " + sec.updated, "meta")
+        for si, sec in enumerate(d.sections):
+            if si:
+                w.ins("─" * 64, "board_div")
+                w.nl()
+            if "共享" in (sec.title or ""):
+                w.ins("●  ", "dot_warn")
+                w.ins(sec.title, "bh_warn")
+            else:
+                idx = self._agent_idx(sec.title)
+                if idx >= 0:
+                    w.ins("●  ", f"dot_ag{idx}")
+                    w.ins(sec.title, f"bh_ag{idx}")
+                else:
+                    w.ins("●  ", "dot_other")
+                    w.ins(sec.title, "bh_plain")
             w.nl()
-            w.blocks(sec.blocks)
+            blocks = sec.blocks
+            if sec.updated:
+                # 「最后更新」已在标题下方显示一次，正文第一条里的同项不再重复
+                w.ins("最后更新 · " + sec.updated, "board_meta")
+                w.nl()
+                if blocks and blocks[0].get("type") == "ul":
+                    its = list(blocks[0].get("items") or [])
+                    if its and re.match(r"^最后更新\s*[:：]", its[0]):
+                        blocks = [dict(blocks[0], items=its[1:])] + list(blocks[1:])
+            w.blocks(blocks)
+            if si < len(d.sections) - 1:
+                w.nl()
 
     def _render_registry(self, w: Doc):
         d = self.data

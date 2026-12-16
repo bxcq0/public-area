@@ -1,8 +1,10 @@
 """Agent（协作者）及其配色。
 
 配置存在本机 config.json 的 agents 字段：
-    [ {"name": "DSH", "aliases": ["DSH", "阿深"], "color": "#1d4ed8"}, ... ]
+    [ {"name": "DeepSeek Harness", "aliases": ["DSH", "阿深"], "color": "#1d4ed8"}, ... ]
 
+**name 写正式大名**（DeepSeek Harness / WorkBuddy）；DSH、Kai、阿深只是自称/简称，
+放在 aliases（匹配词）里，这样数据里写旧名或简称也照样认得出、上对色。
 数据目录里出现的「谁在管」/ 公告板小节 / 信件收发人 / 日志发言人，
 按「开头那个词」去匹配 agents 的 name 或 aliases（不区分大小写），
 匹配到的就用这个 agent 的颜色上色；匹配不到用默认灰。
@@ -13,8 +15,8 @@ from __future__ import annotations
 import re
 
 DEFAULT_AGENTS = [
-    {"name": "DSH", "aliases": ["DSH", "阿深"], "color": "#1d4ed8"},
-    {"name": "WorkBuddy", "aliases": ["WorkBuddy", "Kai"], "color": "#047857"},
+    {"name": "DeepSeek Harness", "aliases": ["DSH", "阿深"], "color": "#1d4ed8"},
+    {"name": "WorkBuddy", "aliases": ["Kai"], "color": "#047857"},
 ]
 
 # 新增 agent 时依次挑一个没用过的颜色
@@ -58,6 +60,11 @@ def normalize_agents(raw) -> list[dict]:
                         aliases.append(a)
             if not aliases:
                 aliases = [name]
+            # 旧配置迁移：以前默认名称写的是简称 DSH，现在正式名统一为 DeepSeek Harness
+            if name.lower() == "dsh":
+                name = "DeepSeek Harness"
+                if not any(a.lower() == "dsh" for a in aliases):
+                    aliases.insert(0, "DSH")
             out.append({"name": name, "aliases": aliases, "color": normalize_color(item.get("color"))})
     if not out:
         out = [dict(a) for a in DEFAULT_AGENTS]
@@ -157,7 +164,7 @@ def soft_bg(color: str, pal: dict, dark: bool) -> str:
 def node_bg(color: str, pal: dict, dark: bool) -> str:
     """关系图谱节点底色：比徽标底更实一点，深浅主题下都能明显看出是哪个 agent 的颜色。"""
     base = pal.get("panel", "#ffffff")
-    return blend(color, base, 0.40 if dark else 0.24)
+    return blend(color, base, 0.55 if dark else 0.30)
 
 
 def text_on(color: str, dark: bool) -> str:
