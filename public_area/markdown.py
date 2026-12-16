@@ -1,8 +1,9 @@
 """轻量 Markdown 解析（公共区用到的语法子集，不引第三方库）。
 
-对外两个入口：
+对外入口：
     inline_tokens(text) -> list[(text, tags)]   # 行内：**加粗**、`代码`、[链接](url)
     parse_blocks(text)  -> list[dict]           # 块级：标题 / 列表 / 引用 / 表格 / 代码块 / 段落
+    strip_frontmatter(text) -> str              # 去掉文档开头的 YAML 头（--- ... ---）
 """
 from __future__ import annotations
 
@@ -15,6 +16,13 @@ LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _OL_RE = re.compile(r"^\d+[.)]\s+")
 _BLOCK_START_RE = re.compile(r"^(#{1,6}\s|>|\||-\s|\d+[.)]\s|```)")
+_FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?", re.S)
+
+
+def strip_frontmatter(text: str) -> str:
+    """去掉文档开头的 YAML 头（--- ... ---），正文照常显示。"""
+    m = _FRONTMATTER_RE.match(text or "")
+    return text[m.end():] if m else text
 
 
 # --------------------------------------------------------------------------

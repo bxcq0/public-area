@@ -38,6 +38,13 @@ class MarkdownTests(unittest.TestCase):
         self.assertEqual(blocks[3]["items"], ["甲", "乙"])
 
 
+    def test_strip_frontmatter(self):
+        md = markdown.strip_frontmatter("---\ntype: 协议\nupdated: 2026-12-16\n---\n\n# 标题\n正文\n")
+        self.assertEqual(md.strip(), "# 标题\n正文")
+        self.assertEqual(markdown.strip_frontmatter("# 没有头\n正文"), "# 没有头\n正文")
+        self.assertEqual(markdown.strip_frontmatter("---\n不是头"), "---\n不是头")
+
+
 class DataTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -245,26 +252,34 @@ class ScaffoldTests(unittest.TestCase):
 class LayoutTests(unittest.TestCase):
     def test_default_views(self):
         vs = layout.default_views()
-        self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs", "graph"])
-        self.assertEqual([v["title"] for v in vs], ["公告板", "登记表", "信箱", "日志", "关系图谱"])
-        self.assertEqual([layout.view_key(v) for v in vs], ["board", "registry", "mail", "logs", "graph"])
+        self.assertEqual(
+            [layout.view_key(v) for v in vs],
+            ["board", "registry", "doc:协议.md", "mail", "read", "logs", "graph"],
+        )
+        self.assertEqual(
+            [v["title"] for v in vs],
+            ["公告板", "登记表", "协议", "信箱", "已读", "日志", "关系图谱"],
+        )
+        self.assertEqual(vs[2]["file"], "协议.md")
+        self.assertEqual(vs[4]["kind"], "read")
 
     def test_move_view_boundaries(self):
         vs = layout.default_views()
         keys = lambda views: [layout.view_key(v) for v in views]
+        base = keys(vs)
         # 把第 0 项拖到第 2 项之前（插入位置 2）→ 0 排到 1 后面
-        self.assertEqual(keys(layout.move_view(vs, 0, 2)), ["registry", "board", "mail", "logs", "graph"])
+        self.assertEqual(keys(layout.move_view(vs, 0, 2)), ["registry", "board", "doc:协议.md", "mail", "read", "logs", "graph"])
         # 拖到最前 / 最后
-        self.assertEqual(keys(layout.move_view(vs, 3, 0)), ["logs", "board", "registry", "mail", "graph"])
-        self.assertEqual(keys(layout.move_view(vs, 0, 4)), ["registry", "mail", "logs", "board", "graph"])
+        self.assertEqual(keys(layout.move_view(vs, 3, 0)), ["mail", "board", "registry", "doc:协议.md", "read", "logs", "graph"])
+        self.assertEqual(keys(layout.move_view(vs, 0, 7)), ["registry", "doc:协议.md", "mail", "read", "logs", "graph", "board"])
         # 拖回原处（紧挨自己前后）不改顺序
-        self.assertEqual(keys(layout.move_view(vs, 1, 1)), keys(vs))
-        self.assertEqual(keys(layout.move_view(vs, 1, 2)), keys(vs))
+        self.assertEqual(keys(layout.move_view(vs, 1, 1)), base)
+        self.assertEqual(keys(layout.move_view(vs, 1, 2)), base)
         # 越界不炸；不改原列表
-        self.assertEqual(keys(layout.move_view(vs, 9, 0)), keys(vs))
-        self.assertEqual(keys(layout.move_view(vs, 6, 99)), keys(vs))
-        self.assertEqual(keys(layout.move_view(vs, 0, 99)), ["registry", "mail", "logs", "graph", "board"])
-        self.assertEqual(keys(vs), ["board", "registry", "mail", "logs", "graph"])
+        self.assertEqual(keys(layout.move_view(vs, 9, 0)), base)
+        self.assertEqual(keys(layout.move_view(vs, 7, 99)), base)
+        self.assertEqual(keys(layout.move_view(vs, 0, 99)), ["registry", "doc:协议.md", "mail", "read", "logs", "graph", "board"])
+        self.assertEqual(keys(vs), base)
 
     def test_normalize_keeps_order_rename_doc_and_fills_missing(self):
         raw = [
@@ -278,15 +293,44 @@ class LayoutTests(unittest.TestCase):
             "bad",
         ]
         vs = layout.normalize_views(raw)
-        self.assertEqual([(v["kind"], v["title"]) for v in vs[:3]], [("doc", "协议"), ("mail", "收件箱"), ("board", "公告板")])
-        self.assertEqual([v["kind"] for v in vs[3:]], ["registry", "logs", "graph"])
-        self.assertEqual(vs[0]["file"], "协议.md")
-        self.assertEqual(layout.view_key(vs[0]), "doc:协议.md")
+        self.assertEqual(
+            [(v["kind"], v["title"]) for v in vs],
+            [
+                ("registry", "登记表"),
+                ("doc", "协议"),
+                ("mail", "收件箱"),
+                ("board", "公告板"),
+                ("read", "已读"),
+                ("logs", "日志"),
+                ("graph", "关系图谱"),
+            ],
+        )
+        self.assertEqual(vs[1]["file"], "协议.md")
+        self.assertEqual(layout.view_key(vs[1]), "doc:协议.md")
+        # 没写协议文档时自动补一个默认协议栏目；重复的只留一个
+        vs2 = layout.normalize_views([{"kind": "mail", "title": "信"}, {"kind": "doc", "title": "协议副本", "file": "协议.md"}])
+        self.assertEqual([v["kind"] for v in vs2].count("doc"), 1)
+        self.assertEqual(next(v for v in vs2 if v["kind"] == "mail")["title"], "信")
+
+    def test_normalize_migrates_old_layout_with_protocol_read(self):
+        # 旧版存下来的四栏布局：补上默认「协议」「已读」，图谱仍按默认顺序放在内置项后
+        old = [
+            {"kind": "board", "title": "公告板"},
+            {"kind": "registry", "title": "登记表"},
+            {"kind": "mail", "title": "信箱"},
+            {"kind": "logs", "title": "日志"},
+        ]
+        vs = layout.normalize_views(old)
+        self.assertEqual(
+            [layout.view_key(v) for v in vs],
+            ["board", "registry", "doc:协议.md", "mail", "read", "logs", "graph"],
+        )
 
     def test_normalize_garbage_gives_defaults(self):
+        expected = ["board", "registry", "doc", "mail", "read", "logs", "graph"]
         for bad in (None, "x", 123, [], [1, 2], [{"kind": "doc", "file": "a\\b.md"}]):
             vs = layout.normalize_views(bad)
-            self.assertEqual([v["kind"] for v in vs], ["board", "registry", "mail", "logs", "graph"])
+            self.assertEqual([v["kind"] for v in vs], expected)
 
     def test_layout_per_dir_and_persist(self):
         tmp = tempfile.TemporaryDirectory()
@@ -305,10 +349,16 @@ class LayoutTests(unittest.TestCase):
 
             cfg2 = config.load_config()
             got_a = layout.get_layout(cfg2, a)
-            self.assertEqual([v["title"] for v in got_a], ["总览", "信箱", "登记表", "日志", "关系图谱", "备忘"])
+            self.assertEqual(
+                [v["title"] for v in got_a],
+                ["总览", "协议", "登记表", "信箱", "已读", "日志", "关系图谱", "备忘"],
+            )
             self.assertEqual(got_a[-1]["file"], "备忘.md")
             # 另一个目录不受影响，仍是默认
-            self.assertEqual([v["kind"] for v in layout.get_layout(cfg2, b)], ["board", "registry", "mail", "logs", "graph"])
+            self.assertEqual(
+                [layout.view_key(v) for v in layout.get_layout(cfg2, b)],
+                ["board", "registry", "doc:协议.md", "mail", "read", "logs", "graph"],
+            )
             # 重新保存（如只改主题）不会丢布局
             cfg2["theme"] = "dark"
             config.save_config(cfg2)
@@ -410,12 +460,79 @@ class ThemeConfigTests(unittest.TestCase):
         # 两套色板 key 必须一致（界面里按 key 取色）
         self.assertEqual(set(theme.LIGHT), set(theme.DARK))
 
+    def test_custom_accent_palette(self):
+        default = theme.palette("light")
+        self.assertEqual(default["accent"], "#c2410c")
+        custom = theme.palette("light", "#1d4ed8")
+        self.assertEqual(custom["accent"], "#1d4ed8")
+        self.assertNotEqual(custom["accent_soft"], default["accent_soft"])
+        self.assertEqual(custom["accent_fg"], "#ffffff")
+        self.assertGreaterEqual(theme.contrast(custom["accent"], custom["panel"]), 3.9)
+        # 空 / 非法 → 保持默认色板
+        self.assertEqual(theme.palette("light", "not-a-color"), default)
+        self.assertEqual(theme.palette("light", ""), default)
+        # 浅色下太浅的颜色自动压深；深色下太暗的自动提亮
+        light_y = theme.palette("light", "#fde047")
+        self.assertNotEqual(light_y["accent"], "#fde047")
+        self.assertGreaterEqual(theme.contrast(light_y["accent"], light_y["panel"]), 3.9)
+        dark_b = theme.palette("dark", "#1d4ed8")
+        self.assertNotEqual(dark_b["accent"], "#1d4ed8")
+        self.assertGreaterEqual(theme.contrast(dark_b["accent"], dark_b["panel"]), 3.9)
+        # 按钮文字色自动选对比度高的那个
+        for mode in ("light", "dark"):
+            for c in ("#fde047", "#1d4ed8", "#047857", "#ffffff", "#000000", "#c2410c"):
+                p = theme.palette(mode, c)
+                best = max(theme.contrast("#ffffff", p["accent"]), theme.contrast("#12151a", p["accent"]))
+                self.assertAlmostEqual(theme.contrast(p["accent_fg"], p["accent"]), best, places=5)
+        self.assertEqual(theme.normalize_accent("#ABC"), "#aabbcc")
+        self.assertEqual(theme.normalize_accent("red"), "")
+
     def test_config_defaults(self):
-        cfg = config.load_config()
-        for k in ("data_dir", "theme", "agents", "agents_by_dir"):
-            self.assertIn(k, cfg)
-        self.assertGreaterEqual(len(cfg["agents"]), 2)
-        self.assertIsInstance(cfg["agents_by_dir"], dict)
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("APPDATA")
+            os.environ["APPDATA"] = td
+            try:
+                cfg = config.load_config()
+                for k in ("data_dir", "theme", "accent", "graph_enabled", "agents", "agents_by_dir"):
+                    self.assertIn(k, cfg)
+                self.assertEqual(cfg["accent"], "")
+                self.assertIs(cfg["graph_enabled"], False)
+                self.assertGreaterEqual(len(cfg["agents"]), 2)
+                self.assertIsInstance(cfg["agents_by_dir"], dict)
+            finally:
+                if old is None:
+                    os.environ.pop("APPDATA", None)
+                else:
+                    os.environ["APPDATA"] = old
+
+    def test_config_accent_and_graph_toggle_persist(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("APPDATA")
+            os.environ["APPDATA"] = td
+            try:
+                cfg = config.load_config()
+                cfg["accent"] = "#ABCDEF"
+                cfg["graph_enabled"] = True
+                config.save_config(cfg)
+                cfg2 = config.load_config()
+                self.assertEqual(cfg2["accent"], "#abcdef")
+                self.assertIs(cfg2["graph_enabled"], True)
+                # 坏字段清洗
+                p = config.config_path()
+                import json
+
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                raw["accent"] = "orange"
+                raw["graph_enabled"] = "yes"
+                p.write_text(json.dumps(raw), encoding="utf-8")
+                cfg3 = config.load_config()
+                self.assertEqual(cfg3["accent"], "")
+                self.assertIs(cfg3["graph_enabled"], False)
+            finally:
+                if old is None:
+                    os.environ.pop("APPDATA", None)
+                else:
+                    os.environ["APPDATA"] = old
 
 
 class AgentTests(unittest.TestCase):

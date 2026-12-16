@@ -22,12 +22,13 @@ from . import __version__
 from . import agents as agents_mod
 from . import config, data, graph as graph_mod, layout, scaffold, theme
 from .data import PublicData
-from .markdown import inline_tokens, parse_blocks
+from .markdown import inline_tokens, parse_blocks, strip_frontmatter
 
 VIEW_INFO = {
     "board": ("公告板", "谁在做什么、在等什么 —— 人类可读的总状态"),
     "registry": ("登记表", "每个话题：谁在管、做到哪、下一步、记录在哪"),
-    "mail": ("信箱", "协作者之间的交接信，读完移到 已读\\ 存档"),
+    "mail": ("信箱", "待读的交接信；读完移到 已读\\，在左侧「已读」栏目看存档"),
+    "read": ("已读", "读过的信存档，保留原文件名、不删"),
     "logs": ("日志", "每天做的事留一行流水，新的在上"),
     "graph": ("关系图谱", "点 = 对话，线 = 联系；点节点看它负责什么，点线看两段对话之间聊了什么"),
 }
@@ -321,7 +322,9 @@ class App:
         self.theme_mode = self.cfg.get("theme", "auto")
         if self.theme_mode not in theme.THEME_MODES:
             self.theme_mode = "auto"
-        self.pal = theme.palette(self.theme_mode)
+        self.accent = theme.normalize_accent(self.cfg.get("accent"))
+        self.graph_enabled = bool(self.cfg.get("graph_enabled", False))
+        self.pal = theme.palette(self.theme_mode, self.accent)
 
         self.dpi = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.fonts = self._make_fonts()
@@ -605,18 +608,59 @@ class App:
 
     def _on_wheel(self, e):
         if self.settings_open:
-            cv = getattr(self, "_settings_canvas", None)
-            if cv is not None:
-                try:
-                    cv.yview_scroll(int(-e.delta / 120), "units")
-                except tk.TclError:
-                    pass
+            self._scroll_settings_wheel(e)
             return
         if self._graph_active():
             return
         try:
             self.text.yview_scroll(int(-e.delta / 120), "units")
             self._repaint_soon()
+        except tk.TclError:
+            pass
+
+    def _scroll_settings_wheel(self, e):
+        """设置页滚轮：内容放得下时完全不滚（避免 Tk 把内容往上滚出空白），放得下时也夹住上下边界。"""
+        cv = getattr(self, "_settings_canvas", None)
+        if cv is None:
+            return
+        try:
+            if not cv.winfo_exists():
+                return
+            bbox = cv.bbox("all")
+            content_h = (bbox[3] - bbox[1]) if bbox else 0
+            view_h = cv.winfo_height()
+            if content_h <= view_h:
+                self._settings_clamp_scroll(cv)
+                return
+            delta = getattr(e, "delta", 0)
+            if delta == 0:
+                return
+            steps = -int(delta / 120)
+            if steps == 0:
+                steps = -1 if delta > 0 else 1
+            cv.yview_scroll(steps, "units")
+            self._settings_clamp_scroll(cv)
+        except tk.TclError:
+            pass
+
+    def _settings_clamp_scroll(self, cv=None):
+        """把设置页滚动位置夹回 [0, 底部]；内容不够高时回到顶部。"""
+        cv = cv if cv is not None else getattr(self, "_settings_canvas", None)
+        if cv is None:
+            return
+        try:
+            bbox = cv.bbox("all")
+            content_h = (bbox[3] - bbox[1]) if bbox else 0
+            view_h = max(1, cv.winfo_height())
+            if content_h <= view_h:
+                cv.yview_moveto(0.0)
+                return
+            top, _bot = cv.yview()
+            max_top = max(0.0, 1.0 - view_h / float(content_h))
+            if top < 0.0:
+                cv.yview_moveto(0.0)
+            elif top > max_top + 1e-6:
+                cv.yview_moveto(max_top)
         except tk.TclError:
             pass
 
@@ -902,9 +946,10 @@ class App:
     # ---------------- 栏目（视图） ----------------
 
     def _views_for_dir(self) -> list[dict]:
-        if self.data_dir is None:
-            return layout.default_views()
-        return layout.get_layout(self.cfg, self.data_dir)
+        views = layout.default_views() if self.data_dir is None else layout.get_layout(self.cfg, self.data_dir)
+        if not self.graph_enabled:
+            views = [v for v in views if v.get("kind") != "graph"]
+        return views
 
     def _ensure_current(self):
         keys = [layout.view_key(v) for v in self.views]
@@ -1441,7 +1486,7 @@ class App:
     def _show_view_meta(self):
         if self.settings_open:
             self.title_lbl.config(text="设置")
-            self.sub_lbl.config(text="数据目录 · Agent 配色 · 外观")
+            self.sub_lbl.config(text="数据目录 · Agent 配色 · 功能 · 主题色 · 外观")
         else:
             v = self._view_by_key(self.current) or (self.views[0] if self.views else None)
             if v is None:
@@ -1460,6 +1505,8 @@ class App:
 
     def _apply_views(self, refresh: bool = True):
         self.views = layout.normalize_views(self.views)
+        if not self.graph_enabled:
+            self.views = [v for v in self.views if v.get("kind") != "graph"]
         self._ensure_current()
         if self.data_dir is not None:
             layout.set_layout(self.cfg, self.data_dir, self.views)
@@ -1542,25 +1589,53 @@ class App:
         # 中间可滚动区域
         holder = tk.Frame(sf, bg=pal["panel"])
         holder.pack(side="top", fill="both", expand=True, padx=(S(30), S(10)), pady=(S(16), 0))
-        cv = tk.Canvas(holder, bg=pal["panel"], highlightthickness=0, bd=0)
-        sb = ttk.Scrollbar(holder, orient="vertical", command=cv.yview, style="Area.Vertical.TScrollbar")
+        cv = tk.Canvas(holder, bg=pal["panel"], highlightthickness=0, bd=0, takefocus=0)
+
+        def _scroll_cmd(*args):
+            # 滚动条拖/点也夹住边界；内容比视口矮时不滚（保持贴顶）
+            try:
+                bbox = cv.bbox("all")
+                content_h = (bbox[3] - bbox[1]) if bbox else 0
+                if content_h <= max(1, cv.winfo_height()):
+                    cv.yview_moveto(0.0)
+                    return
+                cv.yview(*args)
+                self._settings_clamp_scroll(cv)
+            except tk.TclError:
+                pass
+
+        sb = ttk.Scrollbar(holder, orient="vertical", command=_scroll_cmd, style="Area.Vertical.TScrollbar")
         cv.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         cv.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(cv, bg=pal["panel"])
         win = cv.create_window((0, 0), window=inner, anchor="nw")
 
-        def _on_inner(_e=None):
+        def _fit_region(_e=None):
             try:
-                cv.configure(scrollregion=cv.bbox("all"))
+                bbox = cv.bbox("all")
+                content_h = (bbox[3] - bbox[1]) if bbox else 0
+                view_h = max(1, cv.winfo_height())
+                width = max(1, cv.winfo_width())
+                # 内容放得下时把滚动区域撑满视口：避免 Tk 在内容比视口矮时仍能把内容往上滚出空白
+                if content_h <= view_h:
+                    cv.configure(scrollregion=(0, 0, width, view_h))
+                    cv.yview_moveto(0.0)
+                else:
+                    cv.configure(scrollregion=(0, 0, width, content_h))
+                    self._settings_clamp_scroll(cv)
             except tk.TclError:
                 pass
 
-        def _on_cv(e):
+        def _on_inner(_e=None):
+            _fit_region()
+
+        def _on_cv(e=None):
             try:
-                cv.itemconfigure(win, width=e.width)
+                cv.itemconfigure(win, width=e.width if e is not None else cv.winfo_width())
             except tk.TclError:
                 pass
+            _fit_region()
 
         inner.bind("<Configure>", _on_inner)
         cv.bind("<Configure>", _on_cv)
@@ -1601,6 +1676,26 @@ class App:
         for i, ag in enumerate(self.agents):
             self._agent_row(agents_box, i, ag)
 
+        # ---- 功能 ----
+        row = section("功能")
+        g_on = self.graph_enabled
+        gb = FlatButton(
+            row,
+            "关系图谱：已开启" if g_on else "关系图谱：已关闭",
+            lambda: self.set_graph_enabled(not self.graph_enabled),
+            self.fonts, padx=S(12), pady=S(3),
+        )
+        if g_on:
+            gb.style(pal["accent_soft"], pal["accent"], pal["accent_soft"], pal["accent"])
+        else:
+            gb.style(pal["panel"], pal["ink2"], pal["panel_hover"], pal["line"])
+        gb.pack(side="left")
+        tk.Label(
+            wrap,
+            text="关系图谱还在继续打磨，先默认关着。点按钮切换：打开后左侧出现「关系图谱」栏目（点 = 对话线，线 = 联系）；关着时不显示、也不在后台推导。",
+            font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
+        ).pack(fill="x", pady=(S(6), 0))
+
         # ---- 外观 ----
         row = section("外观")
         for mode, label in (("auto", "自动"), ("light", "浅色"), ("dark", "深色")):
@@ -1612,12 +1707,31 @@ class App:
             b.pack(side="left", padx=(S(8), 0))
         tk.Label(wrap, text="主题「自动」= 跟随 Windows 应用深浅色。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(S(6), 0))
 
-        # 内容重建完后再恢复滚动位置
+        # ---- 主题色 ----
+        row = section("主题色")
+        swatch = FlatButton(row, "■  选择主题色", self._pick_accent, self.fonts, padx=S(12), pady=S(3))
+        swatch.style(pal["accent_soft"], pal["accent"], pal["sel"], pal["accent"])
+        swatch.pack(side="left")
+        tk.Label(
+            row,
+            text=pal.get("accent", "") + ("（默认橙色）" if not self.accent else "（自定义）"),
+            font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w",
+        ).pack(side="left", padx=(S(8), 0))
+        if self.accent:
+            self._mk_btn(row, "恢复默认橙色", lambda: self.set_accent(""), padx=10, pady=3).pack(side="right")
+        tk.Label(
+            wrap,
+            text="选中栏目、链接、主按钮、「●」圆点等强调色会一起换；浅色 / 深色主题会自动调好对比度，太浅或太暗时自动压深 / 提亮。",
+            font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
+        ).pack(fill="x", pady=(S(6), 0))
+
+        # 内容重建完后再恢复滚动位置（内容不够高时 _fit_region 会归零）
         try:
             self.root.update_idletasks()
-            cv.configure(scrollregion=cv.bbox("all"))
+            _fit_region()
             if frac:
                 cv.yview_moveto(frac)
+                self._settings_clamp_scroll(cv)
         except tk.TclError:
             pass
 
@@ -1918,12 +2032,62 @@ class App:
         self.cfg["theme"] = mode
         config.save_config(self.cfg)
         if changed:
-            self.pal = theme.palette(mode)
+            self.pal = theme.palette(mode, self.accent)
             self._style()
         if self.settings_open:
             self._refresh_settings()
         elif changed:
             self.render(keep_scroll=True)
+
+    def set_accent(self, color):
+        """改主题色；传空 / 非法值 = 恢复默认橙色。"""
+        new = theme.normalize_accent(color)
+        if new == self.accent:
+            return
+        self.accent = new
+        self.cfg["accent"] = new
+        config.save_config(self.cfg)
+        self.pal = theme.palette(self.theme_mode, self.accent)
+        self._style()
+        if self.settings_open:
+            self._refresh_settings()
+        else:
+            self.render(keep_scroll=True)
+
+    def _pick_accent(self):
+        cur = self.pal.get("accent", "#c2410c")
+        try:
+            _rgb, chosen = colorchooser.askcolor(color=cur, title="选择主题色", parent=self.root)
+        except tk.TclError:
+            return
+        if not chosen:
+            return
+        self.set_accent(chosen)
+
+    def set_graph_enabled(self, on: bool):
+        """设置里的「关系图谱」开关：关着时左侧不出现图谱栏目，打开后接在末尾。"""
+        on = bool(on)
+        if on == self.graph_enabled:
+            return
+        self.graph_enabled = on
+        self.cfg["graph_enabled"] = on
+        if on:
+            if not any(v.get("kind") == "graph" for v in self.views):
+                self.views = layout.normalize_views(self.views + [{"kind": "graph", "title": layout.DEFAULT_TITLES["graph"]}])
+        else:
+            self.views = [v for v in self.views if v.get("kind") != "graph"]
+            self._reset_graph_state()
+        self._ensure_current()
+        if self.data_dir is not None:
+            layout.set_layout(self.cfg, self.data_dir, self.views)
+        config.save_config(self.cfg)
+        self._rebuild_nav()
+        self._update_chrome()
+        self._show_view_meta()
+        if self.settings_open:
+            self._refresh_settings()
+        else:
+            self.render(keep_scroll=False)
 
     def manual_refresh(self):
         if self.data_dir is None:
@@ -1990,9 +2154,11 @@ class App:
                 "board": f"{len(d.sections)} 节",
                 "registry": f"{len(d.topics)} 项",
                 "mail": f"{len(d.pending)} 待读",
+                "read": f"{len(d.read)} 封",
                 "logs": f"{d.log_count} 条",
-                "graph": f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点",
             }
+            if self.graph_enabled:
+                counts["graph"] = f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点"
         for v in self.views:
             item = self.navs.get(layout.view_key(v))
             if item is None:
@@ -2764,6 +2930,7 @@ class App:
                 "board": self._render_board,
                 "registry": self._render_registry,
                 "mail": self._render_mail,
+                "read": self._render_read,
                 "logs": self._render_logs,
             }[view["kind"]](w)
 
@@ -2816,7 +2983,7 @@ class App:
             w.ins("在数据目录里新建它（Markdown 文本，UTF-8），保存后这里会自动刷新显示。", "para")
             w.nl()
             return
-        blocks = parse_blocks(text)
+        blocks = parse_blocks(strip_frontmatter(text))
         if not blocks:
             w.ins(view["title"], "h2")
             w.nl()
@@ -2899,38 +3066,52 @@ class App:
             w.nl()
             w.blocks(d.registry_more)
 
-    def _render_mail(self, w: Doc):
-        d = self.data
-        groups = (
-            ("待读", d.pending, "信箱里还没被读走的信"),
-            ("已读", d.read, "读完移到 已读\\ 存档"),
-        )
-        for gi, (name, letters, desc) in enumerate(groups):
-            if gi:
-                w.nl()
-            w.ins(name, "h2")
-            w.ins(f"    {desc} · {len(letters)} 封", "meta")
+    def _render_letter(self, w: Doc, l):
+        key = l.key
+        opened = key in self.open_letters
+        lt = self.bind_letter(key)
+        w.ins("▾ " if opened else "▸ ", "arrow", lt)
+        direction = (l.sender or "?") + (" → " + l.receiver if l.receiver else "")
+        w.ins(" " + direction + " ", self._badge(l.sender), lt)
+        w.ins(" ", lt)
+        w.inline(l.subject or "（无主题）", ("letter_subj", lt), bold="letter_subj_b")
+        w.ins("    " + l.time, "meta", lt)
+        if l.pending:
+            w.ins("    信箱\\" + l.folder, "meta", lt)
+        w.nl()
+        if opened:
+            w.blocks(l.blocks, indent=True)
             w.nl()
-            if not letters:
-                w.ins("（暂无）", "para")
-                w.nl()
-                continue
+
+    def _render_mail(self, w: Doc):
+        """信箱栏目 = 待读（还没读走的信）；读过的信分到左侧「已读」栏目。"""
+        d = self.data
+        letters = d.pending
+        w.ins("待读", "h2")
+        w.ins(f"    信箱里还没被读走的信 · {len(letters)} 封", "meta")
+        w.nl()
+        if not letters:
+            w.ins("没有待读的信。", "para")
+            w.nl()
+        else:
             for l in letters:
-                key = l.key
-                opened = key in self.open_letters
-                lt = self.bind_letter(key)
-                w.ins("▾ " if opened else "▸ ", "arrow", lt)
-                direction = (l.sender or "?") + (" → " + l.receiver if l.receiver else "")
-                w.ins(" " + direction + " ", self._badge(l.sender), lt)
-                w.ins(" ", lt)
-                w.inline(l.subject or "（无主题）", ("letter_subj", lt), bold="letter_subj_b")
-                w.ins("    " + l.time, "meta", lt)
-                if l.pending:
-                    w.ins("    信箱\\" + l.folder, "meta", lt)
-                w.nl()
-                if opened:
-                    w.blocks(l.blocks, indent=True)
-                    w.nl()
+                self._render_letter(w, l)
+        w.ins("读过的信在左侧「已读」栏目（读完移到 已读\\ 存档，保留原文件名、不删）。", "meta")
+        w.nl()
+
+    def _render_read(self, w: Doc):
+        """已读栏目 = 读过的信存档，默认折叠，点信头展开看原文。"""
+        d = self.data
+        letters = d.read
+        w.ins("已读存档", "h2")
+        w.ins(f"    读完移到 已读\\ 存档 · {len(letters)} 封", "meta")
+        w.nl()
+        if not letters:
+            w.ins("（还没有已读的信）", "para")
+            w.nl()
+            return
+        for l in letters:
+            self._render_letter(w, l)
 
     def _render_logs(self, w: Doc):
         d = self.data

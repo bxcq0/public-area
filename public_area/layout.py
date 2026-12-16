@@ -1,5 +1,7 @@
-"""左侧栏目（视图）布局：内置四块 + 自定义文档页，可改名、换位、增删。
+"""左侧栏目（视图）布局：内置栏目 + 默认「协议」文档页 + 自定义文档页，可改名、换位、增删。
 
+内置：公告板 / 登记表 / 信箱（待读）/ 已读（存档）/ 日志 / 关系图谱（默认不在左侧显示，
+由设置里的开关控制）；另默认把数据目录根的 协议.md 接成「协议」文档栏目。
 布局存在本机配置（%APPDATA%\\PublicArea\\config.json 的 layouts 字段），按数据目录分开存：
     layouts: { "<规范化目录路径>": [ {"kind": "board", "title": "公告板"},
                                     {"kind": "doc", "title": "协议", "file": "协议.md"}, ... ] }
@@ -17,15 +19,27 @@ BUILTINS = (
     ("board", "公告板"),
     ("registry", "登记表"),
     ("mail", "信箱"),
+    ("read", "已读"),
     ("logs", "日志"),
     ("graph", "关系图谱"),
 )
 DEFAULT_TITLES = dict(BUILTINS)
 BUILTIN_KINDS = tuple(DEFAULT_TITLES)
+PROTOCOL_FILE = "协议.md"
+PROTOCOL_TITLE = "协议"
 
 
 def default_views() -> list[dict]:
-    return [{"kind": k, "title": t} for k, t in BUILTINS]
+    """默认栏目顺序：公告板 / 登记表 / 协议 / 信箱 / 已读 / 日志 / 关系图谱。"""
+    return [
+        {"kind": "board", "title": "公告板"},
+        {"kind": "registry", "title": "登记表"},
+        {"kind": "doc", "title": PROTOCOL_TITLE, "file": PROTOCOL_FILE},
+        {"kind": "mail", "title": "信箱"},
+        {"kind": "read", "title": "已读"},
+        {"kind": "logs", "title": "日志"},
+        {"kind": "graph", "title": "关系图谱"},
+    ]
 
 
 def view_key(v: dict) -> str:
@@ -47,8 +61,16 @@ def _bad_doc_name(name: str) -> bool:
     return any(ch in name for ch in '/\\<>"|?*')
 
 
+def _default_rank(v: dict) -> int:
+    k = view_key(v)
+    for i, spec in enumerate(default_views()):
+        if view_key(spec) == k:
+            return i
+    return 10 ** 6
+
+
 def normalize_views(raw) -> list[dict]:
-    """清洗保存的栏目列表：丢掉坏条目，缺的内置栏目按默认名补回。"""
+    """清洗保存的栏目列表：丢掉坏条目，缺的内置栏目和「协议」按默认位置补回。"""
     out: list[dict] = []
     seen_k: set[str] = set()
     seen_f: set[str] = set()
@@ -69,9 +91,21 @@ def normalize_views(raw) -> list[dict]:
                     continue
                 seen_f.add(f.lower())
                 out.append({"kind": "doc", "title": title or f[:-3], "file": f})
-    for k, t in BUILTINS:
-        if k not in seen_k:
-            out.append({"kind": k, "title": t})
+    # 补齐缺失项：按默认顺序插到合适位置，保留已有栏目的手动排序
+    for spec in default_views():
+        if spec["kind"] == "doc":
+            if any(
+                v.get("kind") == "doc" and str(v.get("file", "")).lower() == PROTOCOL_FILE.lower()
+                for v in out
+            ):
+                continue
+        elif spec["kind"] in seen_k:
+            continue
+        rank = _default_rank(spec)
+        pos = next((i for i, v in enumerate(out) if _default_rank(v) > rank), len(out))
+        out.insert(pos, dict(spec))
+        if spec["kind"] != "doc":
+            seen_k.add(spec["kind"])
     return out
 
 

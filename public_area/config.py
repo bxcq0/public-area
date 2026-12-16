@@ -2,14 +2,16 @@
 
 位置：%APPDATA%\\PublicArea\\config.json
 字段：
-    data_dir  数据目录（绝对路径）
-    theme     auto / light / dark
-    layouts   左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
-    agents    默认协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
+    data_dir      数据目录（绝对路径）
+    theme         auto / light / dark
+    accent        自定义主题色（#rrggbb；空 = 默认橙色）
+    graph_enabled 是否在左侧显示「关系图谱」栏目（默认关）
+    layouts       左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
+    agents        默认协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
     agents_by_dir 按数据目录分开的 agent 名单与配色：
-              { "<目录路径>": [ {name, aliases, color}, ... ] }（没有就用默认 agents）
-    graph_pos 关系图谱里手动拖过的节点位置，按数据目录分开：
-              { "<目录路径>": { "<对话线 key>": [x, y] } }（0..1 归一化坐标）
+                  { "<目录路径>": [ {name, aliases, color}, ... ] }（没有就用默认 agents）
+    graph_pos     关系图谱里手动拖过的节点位置，按数据目录分开：
+                  { "<目录路径>": { "<对话线 key>": [x, y] } }（0..1 归一化坐标）
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import os
 from pathlib import Path
 
 from . import agents as _agents
+from . import theme as _theme
 
 APP_DIR_NAME = "PublicArea"
 DEFAULT_SUGGEST = Path(r"D:\data\公共区")
@@ -32,6 +35,8 @@ def _defaults() -> dict:
     return {
         "data_dir": "",
         "theme": "auto",
+        "accent": "",
+        "graph_enabled": False,
         "layouts": {},
         "agents": _agents.normalize_agents(None),
         "agents_by_dir": {},
@@ -49,6 +54,10 @@ def load_config() -> dict:
                 cfg["data_dir"] = raw["data_dir"]
             if isinstance(raw.get("theme"), str):
                 cfg["theme"] = raw["theme"]
+            if isinstance(raw.get("accent"), str):
+                cfg["accent"] = _theme.normalize_accent(raw["accent"])
+            if isinstance(raw.get("graph_enabled"), bool):
+                cfg["graph_enabled"] = raw["graph_enabled"]
             if isinstance(raw.get("layouts"), dict):
                 cfg["layouts"] = raw["layouts"]
             if isinstance(raw.get("agents"), list):
@@ -81,6 +90,8 @@ def save_config(cfg: dict) -> None:
         out = {
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
+            "accent": _theme.normalize_accent(cfg.get("accent")),
+            "graph_enabled": bool(cfg.get("graph_enabled", False)),
             "layouts": layouts if isinstance(layouts, dict) else {},
             "agents": _agents.normalize_agents(cfg.get("agents")),
             "agents_by_dir": ab,
