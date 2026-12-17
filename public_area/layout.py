@@ -6,6 +6,10 @@
     layouts: { "<规范化目录路径>": [ {"kind": "board", "title": "公告板"},
                                     {"kind": "doc", "title": "协议", "file": "协议.md"}, ... ] }
 数据目录本身只读，不往里写布局文件。
+
+可移除栏目：被移除的栏目键记在 hidden_views 里（同样按数据目录分开），
+normalize_views 仍会补齐缺失内置栏目，再由 filter_hidden 过滤掉被移除的；
+「恢复默认布局」会清掉该目录的 layouts 与 hidden_views 两条记录。
 """
 from __future__ import annotations
 
@@ -136,10 +140,77 @@ def _dir_key(data_dir) -> str:
     return os.path.normcase(os.path.normpath(str(Path(data_dir).resolve())))
 
 
+def _hidden_map(cfg: dict, create: bool = False) -> dict:
+    hv = cfg.get("hidden_views") if isinstance(cfg, dict) else None
+    if not isinstance(hv, dict):
+        if not create or not isinstance(cfg, dict):
+            return {}
+        hv = {}
+        cfg["hidden_views"] = hv
+    return hv
+
+
+def get_hidden(cfg: dict, data_dir) -> set[str]:
+    """某数据目录被手动移除的栏目键集合。"""
+    if data_dir is None:
+        return set()
+    raw = _hidden_map(cfg).get(_dir_key(data_dir))
+    if not isinstance(raw, list):
+        return set()
+    return {x for x in raw if isinstance(x, str) and x}
+
+
+def filter_hidden(cfg: dict, data_dir, views) -> list[dict]:
+    hidden = get_hidden(cfg, data_dir)
+    if not hidden:
+        return list(views)
+    return [v for v in views if view_key(v) not in hidden]
+
+
+def hide_view(cfg: dict, data_dir, key: str) -> dict:
+    """把某栏目标记为「已移除」（只记配置；normalize 仍会补回再被过滤掉）。"""
+    if data_dir is None or not key:
+        return cfg
+    hv = _hidden_map(cfg, create=True)
+    k = _dir_key(data_dir)
+    cur = hv.get(k) if isinstance(hv.get(k), list) else []
+    cur = [x for x in cur if x != key]
+    cur.append(key)
+    hv[k] = cur
+    return cfg
+
+
+def unhide_view(cfg: dict, data_dir, key: str) -> dict:
+    """取消「已移除」标记（重新加上这个栏目时用）。"""
+    if data_dir is None:
+        return cfg
+    hv = _hidden_map(cfg)
+    k = _dir_key(data_dir)
+    cur = hv.get(k)
+    if isinstance(cur, list):
+        nxt = [x for x in cur if x != key]
+        if nxt:
+            hv[k] = nxt
+        else:
+            hv.pop(k, None)
+    return cfg
+
+
+def reset_layout(cfg: dict, data_dir) -> list[dict]:
+    """恢复默认布局：清掉该目录的 layouts 与 hidden_views，返回默认栏目列表。"""
+    k = _dir_key(data_dir)
+    layouts = cfg.get("layouts") if isinstance(cfg, dict) else None
+    if isinstance(layouts, dict):
+        layouts.pop(k, None)
+    hv = _hidden_map(cfg)
+    hv.pop(k, None)
+    return get_layout(cfg, data_dir)
+
+
 def get_layout(cfg: dict, data_dir) -> list[dict]:
     layouts = cfg.get("layouts") if isinstance(cfg, dict) else None
     raw = layouts.get(_dir_key(data_dir)) if isinstance(layouts, dict) else None
-    return normalize_views(raw)
+    return filter_hidden(cfg, data_dir, normalize_views(raw))
 
 
 def set_layout(cfg: dict, data_dir, views: list[dict]) -> dict:

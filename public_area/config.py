@@ -7,6 +7,7 @@
     accent        自定义主题色（#rrggbb；空 = 默认橙色）
     graph_enabled 是否在左侧显示「关系图谱」栏目（默认关）
     layouts       左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
+    hidden_views  手动移除的栏目（按数据目录分开）：{ "<目录路径>": ["mail", "doc:协议.md", ...] }
     agents        默认协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
     agents_by_dir 按数据目录分开的 agent 名单与配色：
                   { "<目录路径>": [ {name, aliases, color}, ... ] }（没有就用默认 agents）
@@ -39,6 +40,7 @@ def _defaults() -> dict:
         "accent": "",
         "graph_enabled": False,
         "layouts": {},
+        "hidden_views": {},
         "agents": _agents.normalize_agents(None),
         "agents_by_dir": {},
         "graph_pos": {},
@@ -61,6 +63,14 @@ def load_config() -> dict:
                 cfg["graph_enabled"] = raw["graph_enabled"]
             if isinstance(raw.get("layouts"), dict):
                 cfg["layouts"] = raw["layouts"]
+            if isinstance(raw.get("hidden_views"), dict):
+                hv = {}
+                for k, v in raw["hidden_views"].items():
+                    if isinstance(k, str) and isinstance(v, list):
+                        keys = [x for x in v if isinstance(x, str) and x]
+                        if keys:
+                            hv[k] = keys
+                cfg["hidden_views"] = hv
             if isinstance(raw.get("agents"), list):
                 cfg["agents"] = _agents.normalize_agents(raw["agents"])
             if isinstance(raw.get("agents_by_dir"), dict):
@@ -88,12 +98,21 @@ def save_config(cfg: dict) -> None:
             for k, v in ab_raw.items():
                 if isinstance(k, str) and isinstance(v, list) and v:
                     ab[k] = _agents.normalize_agents(v)
+        hv_raw = cfg.get("hidden_views")
+        hv: dict = {}
+        if isinstance(hv_raw, dict):
+            for k, v in hv_raw.items():
+                if isinstance(k, str) and isinstance(v, list):
+                    keys = [x for x in v if isinstance(x, str) and x]
+                    if keys:
+                        hv[k] = keys
         out = {
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
             "accent": _theme.normalize_accent(cfg.get("accent")),
             "graph_enabled": bool(cfg.get("graph_enabled", False)),
             "layouts": layouts if isinstance(layouts, dict) else {},
+            "hidden_views": hv,
             "agents": _agents.normalize_agents(cfg.get("agents")),
             "agents_by_dir": ab,
             "graph_pos": graph_pos if isinstance(graph_pos, dict) else {},

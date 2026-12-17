@@ -35,6 +35,13 @@ VIEW_INFO = {
 POLL_MS = 1500
 
 
+def find_matches(text: str, needle: str) -> list[tuple[int, int]]:
+    """文档内查找：忽略大小写、不重叠地找全部命中，返回字符偏移区间 [(start, end), ...]。"""
+    if not text or not needle:
+        return []
+    return [(m.start(), m.end()) for m in re.finditer(re.escape(needle), text, re.IGNORECASE)]
+
+
 # --------------------------------------------------------------------------
 # 小部件
 # --------------------------------------------------------------------------
@@ -67,11 +74,13 @@ class NavItem(tk.Frame):
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
 
-    def bind_nav(self, on_press, on_motion, on_release):
+    def bind_nav(self, on_press, on_motion, on_release, on_menu=None):
         for w in (self, self.lbl, self.cnt, self.ind):
             w.bind("<ButtonPress-1>", lambda e: on_press(self.key, e))
             w.bind("<B1-Motion>", lambda e: on_motion(self.key, e))
             w.bind("<ButtonRelease-1>", lambda e: on_release(self.key, e))
+            if on_menu is not None:
+                w.bind("<Button-3>", lambda e: on_menu(self.key, e))
 
     def _enter(self, _e):
         self.hover = True
@@ -166,7 +175,7 @@ class NavItem(tk.Frame):
 class AddNavItem(tk.Frame):
     """侧边栏末尾的「＋ 新增栏目」行。"""
 
-    def __init__(self, master, command, fonts: dict):
+    def __init__(self, master, command, fonts: dict, on_menu=None):
         super().__init__(master, cursor="hand2")
         self.command = command
         self.hover = False
@@ -177,6 +186,8 @@ class AddNavItem(tk.Frame):
             w.bind("<Button-1>", lambda e: self.command())
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
+            if on_menu is not None:
+                w.bind("<Button-3>", lambda e: on_menu(e))
 
     def _enter(self, _e):
         self.hover = True
@@ -331,10 +342,17 @@ class App:
 
         # 先确定数据目录，再读它自己的 agent 名单（不同数据目录互不串名单）
         arg_dir = getattr(args, "data_dir", None)
+        self.missing_dir: Path | None = None   # 记过 / 传入、但目录已找不到的路径
         if arg_dir:
             self.data_dir: Path | None = Path(arg_dir)
-        elif self.cfg.get("data_dir") and Path(self.cfg["data_dir"]).is_dir():
-            self.data_dir = Path(self.cfg["data_dir"])
+        elif self.cfg.get("data_dir"):
+            saved = Path(self.cfg["data_dir"])
+            if saved.is_dir():
+                self.data_dir = saved
+            else:
+                # 上次用的数据目录不见了（移动/删除/盘没连上）：先记着，给提示页
+                self.data_dir = None
+                self.missing_dir = saved
         else:
             self.data_dir = None
         self.agents: list[dict] = layout.get_agents_for(self.cfg, self.data_dir)
@@ -352,6 +370,21 @@ class App:
         self._repaint_job = None
         self.link_n = 0
         self.letter_n = 0
+
+        # 开始页 / 数据目录不见了提示页（盖在卡片上）
+        self._home_frame: tk.Frame | None = None
+        self._home_mode: str | None = None       # "start" / "missing" / None
+        self._home_missing: Path | None = None
+
+        # 文档内查找条（Ctrl+F）
+        self._find_bar: tk.Frame | None = None
+        self._find_entry: tk.Entry | None = None
+        self._find_var: tk.StringVar | None = None
+        self._find_info: tk.Label | None = None
+        self._find_open = False
+        self._find_needle = ""
+        self._find_hits: list[tuple[int, int]] = []
+        self._find_idx = -1
 
         # 侧边栏交互状态：拖动换位 / 双击改名 / 末尾 ＋ 新增
         self.add_item: AddNavItem | None = None
@@ -415,9 +448,6 @@ class App:
         self._rebuild_nav()
         self._show_view_meta()
         self.reload(keep_scroll=False)
-
-        if self.data_dir is None and not arg_dir:
-            self.root.after(250, self._first_run)
 
         self.root.after(POLL_MS, self._poll)
 
@@ -563,6 +593,10 @@ class App:
         self.root.bind("<F5>", lambda e: self.manual_refresh())
         self.root.bind("<Control-r>", lambda e: self.manual_refresh())
         self.root.bind("<Control-R>", lambda e: self.manual_refresh())
+        self.root.bind("<Control-f>", lambda e: self.open_find())
+        self.root.bind("<Control-F>", lambda e: self.open_find())
+        # 侧栏空白处右键：新增栏目 / 恢复默认布局
+        self.nav_frame.bind("<Button-3>", self._nav_bg_menu)
 
     def _scroll_text(self, *args):
         self.text.yview(*args)
@@ -729,6 +763,9 @@ class App:
             lightcolor=[("pressed", pal["accent"]), ("active", pal["muted"])],
         )
 
+        if self._home_mode is not None:
+            self._build_home()
+        self._style_find_bar()
         if self.graph_frame is not None:
             self.graph_frame.configure(bg=pal["panel"])
         if self.graph_canvas is not None:
@@ -823,6 +860,10 @@ class App:
         T("dot_warn", font=f["body"], foreground=pal["warn"])
         T("badge_other", font=f["small_bold"], foreground=pal["other"], background=pal["other_soft"])
         T("dot_other", font=f["body"], foreground=pal["other"])
+
+        # 文档内查找高亮：全部命中用浅底，当前命中用强调色底
+        T("find_all", background=pal["sel"], foreground=pal["ink"])
+        T("find_cur", background=pal["accent"], foreground=pal["accent_fg"])
 
     # ---------------- Agent 配色匹配 ----------------
 
@@ -938,7 +979,7 @@ class App:
         pal = self.pal
         if self.sync_kind == "ok":
             self.sync_lbl.config(fg=pal["ok"])
-        elif self.sync_kind == "err":
+        elif self.sync_kind in ("err", "missing"):
             self.sync_lbl.config(fg=pal["err"])
         else:
             self.sync_lbl.config(fg=pal["muted"], text="● 未连接")
@@ -990,10 +1031,10 @@ class App:
             key = layout.view_key(v)
             item = NavItem(self.nav_frame, key, v["title"], self.fonts)
             item.pack(fill="x", pady=self.S(1))
-            item.bind_nav(self._nav_press, self._nav_motion, self._nav_release)
+            item.bind_nav(self._nav_press, self._nav_motion, self._nav_release, self._nav_menu)
             item.style(self.pal)
             self.navs[key] = item
-        self.add_item = AddNavItem(self.nav_frame, self._begin_add, self.fonts)
+        self.add_item = AddNavItem(self.nav_frame, self._begin_add, self.fonts, on_menu=self._add_menu)
         self.add_item.pack(fill="x", pady=(self.S(2), 0))
         self.add_item.style(self.pal)
 
@@ -1383,6 +1424,110 @@ class App:
         v["title"] = t
         self._apply_views(refresh=True)
 
+    # ---- 侧栏右键菜单：重命名 / 移除栏目 / 恢复默认布局 ----
+
+    def _popup_menu(self, e, items):
+        pal = self.pal
+        menu = tk.Menu(
+            self.root, tearoff=0, bg=pal["panel"], fg=pal["ink"],
+            activebackground=pal["accent_soft"], activeforeground=pal["accent"],
+            bd=1, relief="solid",
+        )
+        for it in items:
+            if it is None:
+                menu.add_separator()
+            else:
+                label, cmd = it
+                menu.add_command(label=label, command=cmd)
+        try:
+            menu.tk_popup(e.x_root, e.y_root)
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                menu.grab_release()
+            except tk.TclError:
+                pass
+
+    def _nav_dismiss(self):
+        self._finish_active_rename()
+        self._cancel_add()
+
+    def _nav_menu(self, key: str, e):
+        self._nav_dismiss()
+        v = self._view_by_key(key)
+        if v is None:
+            return
+        title = v.get("title", "")
+        short = title if len(title) <= 8 else title[:7] + "…"
+        self._popup_menu(e, [
+            ("重命名", lambda k=key: self._begin_rename(k)),
+            (f"移除栏目「{short}」", lambda k=key: self._remove_view(k)),
+            None,
+            ("恢复默认布局", self._restore_default_layout),
+        ])
+
+    def _add_menu(self, e):
+        self._nav_dismiss()
+        self._popup_menu(e, [
+            ("新增栏目", self._begin_add),
+            None,
+            ("恢复默认布局", self._restore_default_layout),
+        ])
+
+    def _nav_bg_menu(self, e):
+        self._nav_dismiss()
+        self._popup_menu(e, [
+            ("新增栏目", self._begin_add),
+            None,
+            ("恢复默认布局", self._restore_default_layout),
+        ])
+
+    def _remove_view(self, key: str):
+        v = self._view_by_key(key)
+        if v is None:
+            return
+        remaining = [x for x in self.views if layout.view_key(x) != key]
+        if not remaining:
+            messagebox.showinfo(
+                "移除栏目",
+                "左侧至少保留一个栏目。可以先在末尾「＋ 新增栏目」加一个，再移除这个。",
+                parent=self.root,
+            )
+            return
+        if key == "graph":
+            self.graph_enabled = False
+            self.cfg["graph_enabled"] = False
+            self._reset_graph_state()
+        if self.current == key:
+            self.current = layout.view_key(remaining[0])
+        if self.data_dir is None:
+            self.views = remaining
+            self._ensure_current()
+            self._rebuild_nav()
+            self._update_chrome()
+            self._show_view_meta()
+            self.render(keep_scroll=False)
+            return
+        layout.hide_view(self.cfg, self.data_dir, key)
+        self._apply_views(refresh=True)
+
+    def _restore_default_layout(self):
+        if self.data_dir is None:
+            views = layout.default_views()
+            if not self.graph_enabled:
+                views = [x for x in views if x.get("kind") != "graph"]
+            self.views = views
+            self._ensure_current()
+            self._rebuild_nav()
+            self._update_chrome()
+            self._show_view_meta()
+            self.render(keep_scroll=False)
+            return
+        self.views = layout.reset_layout(self.cfg, self.data_dir)
+        self._ensure_current()
+        self._apply_views(refresh=True)
+
     def _begin_add(self):
         if self.data_dir is None:
             messagebox.showinfo("新增栏目", "先打开一个数据目录，再新增栏目。", parent=self.root)
@@ -1461,6 +1606,7 @@ class App:
             return
         self._add_editing = False
         key = layout.view_key(view)
+        layout.unhide_view(self.cfg, self.data_dir, key)  # 之前移除过同名文档栏目：加回来就取消移除标记
         self.views.append(view)
         self.current = key
         self._leave_settings()
@@ -1505,6 +1651,7 @@ class App:
 
     def _apply_views(self, refresh: bool = True):
         self.views = layout.normalize_views(self.views)
+        self.views = layout.filter_hidden(self.cfg, self.data_dir, self.views)
         if not self.graph_enabled:
             self.views = [v for v in self.views if v.get("kind") != "graph"]
         self._ensure_current()
@@ -1534,6 +1681,7 @@ class App:
         self._cancel_add()
         self._finish_active_rename()
         self.settings_open = True
+        self._hide_find_visual()
         if self.settings_frame is None:
             self.settings_frame = tk.Frame(self.holder, highlightthickness=1, bd=0)
         self.card.pack_forget()
@@ -1801,6 +1949,125 @@ class App:
                 return None, f"没能在数据目录里新建 {name}：\n{type(exc).__name__}: {exc}"
         return {"kind": "doc", "title": stem, "file": name}, ""
 
+    # ---------------- 开始页 / 数据目录不见了 / 示例模板 ----------------
+
+    def _build_home(self):
+        pal, f, S = self.pal, self.fonts, self.S
+        if self._home_frame is None:
+            self._home_frame = tk.Frame(self.card, bg=pal["panel"])
+        fr = self._home_frame
+        for ch in fr.winfo_children():
+            ch.destroy()
+        fr.configure(bg=pal["panel"])
+        wrap = tk.Frame(fr, bg=pal["panel"])
+        wrap.pack(expand=True, fill="x", padx=S(56), pady=S(28))
+        if self._home_mode == "missing":
+            heading = "找不到之前的数据目录"
+            msg = (
+                f"{self._home_missing or ''}\n"
+                "可能被移动、重命名、删除了，或者 U 盘 / 网盘还没连上。\n"
+                "资料不会丢：找到那个文件夹后，用下面的「打开已有资料…」选它就行。"
+            )
+        else:
+            heading = "交接台"
+            msg = (
+                "一个本地文件夹的总状态窗口：公告板、登记表、协议、信箱、已读、日志都在里面。\n"
+                "资料只放在你选的本地文件夹，不进代码仓库、不上传；平时只读，只有新建时才会生成骨架。"
+            )
+        tk.Label(wrap, text=heading, font=f["h1"], fg=pal["ink"], bg=pal["panel"], anchor="w").pack(fill="x")
+        tk.Label(
+            wrap, text=msg, font=f["body"], fg=pal["muted"], bg=pal["panel"],
+            anchor="w", justify="left", wraplength=S(600), pady=S(10),
+        ).pack(fill="x")
+
+        def action(btn_text, desc, cmd, primary=False):
+            row = tk.Frame(wrap, bg=pal["panel"])
+            row.pack(fill="x", pady=S(4))
+            self._mk_btn(row, btn_text, cmd, primary=primary, padx=16, pady=7).pack(side="left")
+            tk.Label(
+                row, text=desc, font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left",
+            ).pack(side="left", padx=(S(14), 0))
+
+        action("打开已有资料…", "选一个里面有 公告板.md / 登记表.md 的文件夹", self.choose_dir, primary=True)
+        action("新建一套资料…", "选一个空文件夹，自动生成整套文档骨架", self.new_area)
+        action("用示例看看", "用示例模板生成到本机，先看配色和结构（之后可以换掉）", self.open_demo)
+        tk.Label(
+            wrap,
+            text="选一次就会记住，以后打开直接进入。左下角「设置」里可以随时更换数据目录、改 Agent 配色、外观和主题色。",
+            font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(600),
+        ).pack(fill="x", pady=(S(12), 0))
+
+    def _show_home(self, mode: str, missing: Path | None = None):
+        if self._find_open:
+            self.close_find()
+        else:
+            self._hide_find_visual()
+        if self.graph_frame is not None:
+            try:
+                self.graph_frame.grid_remove()
+            except tk.TclError:
+                pass
+        self._home_mode = mode
+        self._home_missing = missing
+        self._build_home()
+        try:
+            self.text.grid_remove()
+            self.vbar.grid_remove()
+            self._home_frame.grid(row=0, column=0, sticky="nsew")
+            self._home_frame.lift()
+        except tk.TclError:
+            pass
+        if mode == "missing":
+            self.title_lbl.config(text="数据目录不见了")
+            self.sub_lbl.config(text=f"找不到：{missing}" if missing else "找不到之前的数据目录")
+        else:
+            self.title_lbl.config(text="开始")
+            self.sub_lbl.config(text="先选一个数据目录；第一次用可以先「用示例看看」")
+        for item in self.navs.values():
+            item.set_active(False)
+        self._paint_settings_btn()
+
+    def _hide_home(self):
+        if self._home_mode is None and self._home_frame is None:
+            return
+        self._home_mode = None
+        self._home_missing = None
+        if self._home_frame is not None:
+            try:
+                self._home_frame.grid_remove()
+            except tk.TclError:
+                pass
+        try:
+            self.text.grid()
+            self.vbar.grid()
+        except tk.TclError:
+            pass
+
+    def open_demo(self):
+        """开始页的「用示例看看」：在 %APPDATA%\\PublicArea\\示例资料 用示例模板建一套并打开（不记住为默认目录）。"""
+        demo = config.config_path().parent / "示例资料"
+        try:
+            if not data.looks_like_public_area(demo):
+                demo.mkdir(parents=True, exist_ok=True)
+                scaffold.create_area(demo, members=scaffold.DEFAULT_MEMBERS, template=True)
+        except Exception as exc:
+            messagebox.showerror(
+                "示例建不了",
+                f"没能在下面这个位置生成示例：\n{demo}\n\n{type(exc).__name__}: {exc}",
+                parent=self.root,
+            )
+            return
+        try:
+            if not (self.cfg.get("agents_by_dir") or {}).get(layout.dir_key(demo)):
+                new_agents = agents_mod.ensure_agents_for(
+                    agents_mod.normalize_agents(None), scaffold.DEFAULT_MEMBERS, fresh_defaults=True
+                )
+                layout.set_agents_for(self.cfg, demo, new_agents)
+                config.save_config(self.cfg)
+        except Exception:
+            pass
+        self._set_data_dir(demo, save=False)
+
     # ---------------- 数据与刷新 ----------------
 
     def show_view(self, key: str):
@@ -1813,10 +2080,6 @@ class App:
         self._leave_settings()
         self._show_view_meta()
         self.render(keep_scroll=False)
-
-    def _first_run(self):
-        if self.data_dir is None:
-            self.choose_dir()
 
     def _suggest_dir(self) -> Path:
         """选文件夹对话框的起始目录：当前数据目录附近，否则「文档 / 桌面 / 主目录」。"""
@@ -2008,6 +2271,7 @@ class App:
 
     def _set_data_dir(self, p: Path, save: bool = False):
         self.data_dir = Path(p)
+        self.missing_dir = None
         if save:
             self.cfg["data_dir"] = str(self.data_dir)
             config.save_config(self.cfg)
@@ -2073,6 +2337,7 @@ class App:
         self.graph_enabled = on
         self.cfg["graph_enabled"] = on
         if on:
+            layout.unhide_view(self.cfg, self.data_dir, "graph")  # 之前手动移除过图谱栏目：重新打开开关就恢复
             if not any(v.get("kind") == "graph" for v in self.views):
                 self.views = layout.normalize_views(self.views + [{"kind": "graph", "title": layout.DEFAULT_TITLES["graph"]}])
         else:
@@ -2096,11 +2361,20 @@ class App:
         self.reload(keep_scroll=True)
 
     def reload(self, keep_scroll: bool = True):
-        if not self.data_dir or not self.data_dir.is_dir():
+        if self.data_dir is None:
             self.data = None
             self.error = None
             self.sig = ()
             self.sync_kind = "idle"
+            self._update_chrome()
+            self.render(keep_scroll=False)
+            return
+        if not self.data_dir.is_dir():
+            # 数据目录被移走 / 删除 / 盘没连上：显示提示页，目录回来会自动恢复
+            self.data = None
+            self.error = None
+            self.sig = ()
+            self.sync_kind = "missing"
             self._update_chrome()
             self.render(keep_scroll=False)
             return
@@ -2170,16 +2444,21 @@ class App:
             self.sync_lbl.config(text="● 已同步 " + time.strftime("%H:%M:%S"))
         elif self.sync_kind == "err":
             self.sync_lbl.config(text="● 读取失败，等待恢复")
+        elif self.sync_kind == "missing":
+            self.sync_lbl.config(text="● 数据目录不见了")
         else:
             self.sync_lbl.config(text="● 未连接")
         self._paint_sync()
 
     def _poll(self):
         try:
-            if self.data_dir and self.data_dir.is_dir():
-                sig = data.signature(self.data_dir, self._doc_files())
-                if sig != self.sig:
-                    self.reload(keep_scroll=True)
+            if self.data_dir is not None:
+                if self.data_dir.is_dir():
+                    sig = data.signature(self.data_dir, self._doc_files())
+                    if sig != self.sig:
+                        self.reload(keep_scroll=True)
+                elif self.sync_kind != "missing":
+                    self.reload(keep_scroll=False)
         except Exception:
             traceback.print_exc()
         self.root.after(POLL_MS, self._poll)
@@ -2870,6 +3149,208 @@ class App:
             hit = True
         self.graph_canvas.config(cursor="hand2" if hit else "arrow")
 
+    # ---------------- 文档内查找（Ctrl+F） ----------------
+
+    def _ensure_find_bar(self):
+        if self._find_bar is not None:
+            return
+        pal, f, S = self.pal, self.fonts, self.S
+        bar = tk.Frame(
+            self.card, bg=pal["panel_hover"],
+            highlightthickness=1, highlightbackground=pal["line"], highlightcolor=pal["line"],
+        )
+        title = tk.Label(bar, text="查找", font=f["small"], bg=pal["panel_hover"], fg=pal["muted"])
+        title.pack(side="left", padx=(S(10), S(6)), pady=S(5))
+        self._find_var = tk.StringVar(value="")
+        ent = tk.Entry(
+            bar, textvariable=self._find_var, font=f["sub"], width=22,
+            bg=pal["panel"], fg=pal["ink"], insertbackground=pal["ink"],
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=pal["line"], highlightcolor=pal["accent"],
+            selectbackground=pal["sel"], selectforeground=pal["ink"],
+        )
+        ent.pack(side="left", ipady=S(3), padx=(0, S(6)))
+        info = tk.Label(bar, text="", font=f["small"], bg=pal["panel_hover"], fg=pal["muted"], width=7, anchor="e")
+        info.pack(side="left", padx=(0, S(4)))
+        up = FlatButton(bar, "↑", lambda: self.find_step(-1), self.fonts, padx=S(6), pady=S(2))
+        dn = FlatButton(bar, "↓", lambda: self.find_step(1), self.fonts, padx=S(6), pady=S(2))
+        cl = FlatButton(bar, "×", self.close_find, self.fonts, padx=S(6), pady=S(2))
+        up.pack(side="left", padx=(0, S(2)), pady=S(4))
+        dn.pack(side="left", padx=(0, S(2)), pady=S(4))
+        cl.pack(side="left", padx=(0, S(6)), pady=S(4))
+        ent.bind("<Return>", lambda e: self.find_step(1))
+        ent.bind("<Shift-Return>", lambda e: self.find_step(-1))
+        ent.bind("<Escape>", lambda e: self.close_find())
+        ent.bind("<KeyRelease>", self._on_find_key)
+        self._find_bar = bar
+        self._find_title = title
+        self._find_entry = ent
+        self._find_info = info
+        self._find_btns = (up, dn, cl)
+        self._style_find_bar()
+
+    def _style_find_bar(self):
+        bar = self._find_bar
+        if bar is None:
+            return
+        pal = self.pal
+        try:
+            bar.configure(bg=pal["panel_hover"], highlightbackground=pal["line"], highlightcolor=pal["line"])
+            self._find_title.configure(bg=pal["panel_hover"], fg=pal["muted"])
+            self._find_info.configure(bg=pal["panel_hover"], fg=pal["muted"])
+            self._find_entry.configure(
+                bg=pal["panel"], fg=pal["ink"], insertbackground=pal["ink"],
+                selectbackground=pal["sel"], selectforeground=pal["ink"],
+                highlightbackground=pal["line"], highlightcolor=pal["accent"],
+            )
+            for b in self._find_btns:
+                b.style(pal["panel_hover"], pal["ink2"], pal["panel"], pal["line"])
+        except tk.TclError:
+            pass
+
+    def _position_find_bar(self):
+        if self._find_bar is None:
+            return
+        try:
+            self._find_bar.place(relx=1.0, x=-self.S(18), y=self.S(10), anchor="ne")
+            self._find_bar.lift()
+        except tk.TclError:
+            pass
+
+    def _hide_find_visual(self):
+        if self._find_bar is not None:
+            try:
+                self._find_bar.place_forget()
+            except tk.TclError:
+                pass
+
+    def _recompute_find(self) -> bool:
+        """关键词变了就重算命中并重新打「全部命中」标签；没变返回 False。"""
+        if self._find_var is None:
+            return False
+        needle = self._find_var.get()
+        if needle == self._find_needle:
+            return False
+        self._find_needle = needle
+        self._find_idx = -1
+        content = self.text.get("1.0", "end-1c")
+        self._find_hits = find_matches(content, needle)
+        self.text.tag_remove("find_all", "1.0", "end")
+        self.text.tag_remove("find_cur", "1.0", "end")
+        for s, e in self._find_hits:
+            self.text.tag_add("find_all", f"1.0+{s}c", f"1.0+{e}c")
+        return True
+
+    def _paint_find(self, scroll: bool = True):
+        """按当前命中序号高亮「当前命中」并更新计数；scroll=True 时滚到眼前。"""
+        if self._find_info is None:
+            return
+        total = len(self._find_hits)
+        if total == 0:
+            self._find_idx = -1
+            self._find_info.config(text="无结果" if self._find_needle else "")
+            return
+        if self._find_idx < 0:
+            self._find_idx = 0
+        self._find_idx %= total
+        self.text.tag_remove("find_cur", "1.0", "end")
+        s, e = self._find_hits[self._find_idx]
+        self.text.tag_add("find_cur", f"1.0+{s}c", f"1.0+{e}c")
+        try:
+            self.text.tag_raise("find_cur")
+        except tk.TclError:
+            pass
+        self._find_info.config(text=f"{self._find_idx + 1}/{total}")
+        if scroll:
+            self.text.see(f"1.0+{e}c")
+            self.text.see(f"1.0+{s}c")
+            self._repaint_soon()
+
+    def open_find(self):
+        if self.settings_open or self._graph_active() or self._home_mode is not None:
+            return "break"
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return "break"
+        self._ensure_find_bar()
+        self._find_open = True
+        self._position_find_bar()
+        try:
+            self._find_entry.focus_set()
+            self._find_entry.select_range(0, "end")
+            if self._find_var is not None and self._find_var.get():
+                self._recompute_find()
+                self._paint_find(True)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def close_find(self):
+        self._find_open = False
+        self._hide_find_visual()
+        if self._find_entry is not None:
+            try:
+                self._find_entry.selection_clear()
+            except tk.TclError:
+                pass
+        try:
+            self.text.tag_remove("find_all", "1.0", "end")
+            self.text.tag_remove("find_cur", "1.0", "end")
+        except tk.TclError:
+            pass
+        self._find_hits = []
+        self._find_idx = -1
+        self._find_needle = None  # 下次打开时重算
+
+    def _on_find_key(self, _e=None):
+        if not self._find_open or self._find_var is None:
+            return
+        if self._find_var.get() == self._find_needle:
+            return
+        try:
+            self._recompute_find()
+            self._paint_find(True)
+        except tk.TclError:
+            pass
+
+    def find_step(self, step: int = 1):
+        if not self._find_open:
+            return self.open_find()
+        if self._find_var is None or not self._find_var.get():
+            return "break"
+        try:
+            self._recompute_find()
+            total = len(self._find_hits)
+            if total == 0:
+                self._paint_find(False)
+                return "break"
+            if self._find_idx < 0:
+                self._find_idx = 0 if step >= 0 else total - 1
+            else:
+                self._find_idx = (self._find_idx + step) % total
+            self._paint_find(True)
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _find_after_render(self):
+        """文档重画后：查找条还开着就重新计算高亮（不强行滚动，保留原阅读位置）。"""
+        if not self._find_open:
+            return
+        self._ensure_find_bar()
+        self._position_find_bar()
+        try:
+            self._find_needle = None
+            self._find_hits = []
+            self._find_idx = -1
+            if self._find_var is not None and self._find_var.get():
+                self._recompute_find()
+                self._paint_find(False)
+            else:
+                if self._find_info is not None:
+                    self._find_info.config(text="")
+        except tk.TclError:
+            pass
+
     # ---------------- 渲染 ----------------
 
     def bind_link(self, url: str) -> str:
@@ -2896,9 +3377,21 @@ class App:
     def render(self, keep_scroll: bool = True):
         if self.settings_open:
             return
+        # 没选目录 / 目录不见了：盖一层开始页或提示页（盖在卡片上，不写文档区）
+        if self.data_dir is None:
+            if self.missing_dir is not None:
+                self._show_home("missing", self.missing_dir)
+            else:
+                self._show_home("start")
+            return
+        if not self.data_dir.is_dir():
+            self._show_home("missing", self.data_dir)
+            return
+        self._hide_home()
         view = self._view_by_key(self.current)
         if view is not None and view.get("kind") == "graph" and self.error is None:
             self._show_graph_ui(True)
+            self._hide_find_visual()
             self._draw_graph()
             return
         if self.graph_frame is not None:
@@ -2937,6 +3430,7 @@ class App:
 
         t.config(state="disabled")
         t.yview_moveto(frac if keep_scroll else 0.0)
+        self._find_after_render()
         self._repaint_soon()
 
     def _render_nodata(self, w: Doc):

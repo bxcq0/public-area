@@ -370,6 +370,67 @@ class LayoutTests(unittest.TestCase):
                 os.environ["APPDATA"] = old
             tmp.cleanup()
 
+    def test_hidden_views_remove_restore_and_persist(self):
+        tmp = tempfile.TemporaryDirectory()
+        old = os.environ.get("APPDATA")
+        os.environ["APPDATA"] = tmp.name
+        try:
+            a, b = Path(tmp.name) / "a", Path(tmp.name) / "b"
+            cfg = config.load_config()
+            self.assertEqual(cfg["hidden_views"], {})
+            layout.hide_view(cfg, a, "mail")
+            layout.hide_view(cfg, a, "doc:协议.md")
+            layout.hide_view(cfg, a, "mail")  # 重复移除不重复记
+            config.save_config(cfg)
+            cfg2 = config.load_config()
+            keys_a = [layout.view_key(v) for v in layout.get_layout(cfg2, a)]
+            self.assertNotIn("mail", keys_a)
+            self.assertNotIn("doc:协议.md", keys_a)
+            self.assertIn("board", keys_a)
+            self.assertEqual(cfg2["hidden_views"][layout.dir_key(a)].count("mail"), 1)
+            # 另一个目录不受影响
+            keys_b = [layout.view_key(v) for v in layout.get_layout(cfg2, b)]
+            self.assertIn("mail", keys_b)
+            self.assertIn("doc:协议.md", keys_b)
+            # 加回栏目：取消移除标记
+            layout.unhide_view(cfg2, a, "mail")
+            keys_a2 = [layout.view_key(v) for v in layout.get_layout(cfg2, a)]
+            self.assertIn("mail", keys_a2)
+            self.assertNotIn("doc:协议.md", keys_a2)
+            # 恢复默认布局：清掉该目录布局与移除记录
+            vs = layout.reset_layout(cfg2, a)
+            self.assertEqual(
+                [layout.view_key(v) for v in vs],
+                [layout.view_key(v) for v in layout.default_views()],
+            )
+            config.save_config(cfg2)
+            cfg3 = config.load_config()
+            self.assertEqual(
+                [layout.view_key(v) for v in layout.get_layout(cfg3, a)],
+                [layout.view_key(v) for v in layout.default_views()],
+            )
+            self.assertNotIn(layout.dir_key(a), cfg3.get("hidden_views", {}))
+            # filter_hidden 对 None 目录安全
+            self.assertEqual(layout.get_hidden(cfg3, None), set())
+            self.assertEqual(len(layout.filter_hidden(cfg3, None, layout.default_views())), len(layout.default_views()))
+        finally:
+            if old is None:
+                os.environ.pop("APPDATA", None)
+            else:
+                os.environ["APPDATA"] = old
+            tmp.cleanup()
+
+    def test_find_matches(self):
+        from public_area.ui import find_matches
+
+        self.assertEqual(find_matches("abc ABC abc", "abc"), [(0, 3), (4, 7), (8, 11)])
+        self.assertEqual(find_matches("你好，你好呀", "你好"), [(0, 2), (3, 5)])
+        self.assertEqual(find_matches("aaa", "aa"), [(0, 2)])  # 不重叠
+        self.assertEqual(find_matches("abc", ""), [])
+        self.assertEqual(find_matches("", "x"), [])
+        self.assertEqual(find_matches("abc", "zz"), [])
+        self.assertEqual(find_matches("a.b[1]", "."), [(1, 2)])  # 特殊字符按字面义
+
     def test_signature_watches_custom_doc(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -493,8 +554,9 @@ class ThemeConfigTests(unittest.TestCase):
             os.environ["APPDATA"] = td
             try:
                 cfg = config.load_config()
-                for k in ("data_dir", "theme", "accent", "graph_enabled", "agents", "agents_by_dir"):
+                for k in ("data_dir", "theme", "accent", "graph_enabled", "hidden_views", "agents", "agents_by_dir"):
                     self.assertIn(k, cfg)
+                self.assertEqual(cfg["hidden_views"], {})
                 self.assertEqual(cfg["accent"], "")
                 self.assertIs(cfg["graph_enabled"], False)
                 self.assertGreaterEqual(len(cfg["agents"]), 2)
