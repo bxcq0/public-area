@@ -851,7 +851,11 @@ class App:
             T(f"bh_ag{i}", font=f["board_sec"], foreground=fg, spacing1=S(26), spacing3=S(2))
             # 日志里的发言人：只给名字上色（不加底色块，免得在紧凑日志行里像黑框）
             T(f"who_ag{i}", font=f["small_bold"], foreground=fg)
+            # 信箱分组的收件人标题（比正文大一号、用该 agent 的颜色）
+            T(f"mb_ag{i}", font=f["sub_bold"], foreground=fg, spacing1=S(16), spacing3=S(4))
         T("who_other", font=f["small_bold"], foreground=pal["other"])
+        T("mb_other", font=f["sub_bold"], foreground=pal["ink"], spacing1=S(16), spacing3=S(4))
+        T("mail_lane", font=f["small_bold"], foreground=pal["ink2"], spacing1=S(8), spacing3=S(2))
         T("bh_warn", font=f["board_sec"], foreground=pal["warn"], spacing1=S(26), spacing3=S(2))
         T("bh_plain", font=f["board_sec"], foreground=pal["ink"], spacing1=S(26), spacing3=S(2))
         T("board_meta", font=f["small"], foreground=pal["muted"], spacing1=S(2), spacing3=S(9), lmargin1=S(19), lmargin2=S(19))
@@ -3571,31 +3575,117 @@ class App:
         w.ins(" ", lt)
         w.inline(l.subject or "（无主题）", ("letter_subj", lt), bold="letter_subj_b")
         w.ins("    " + l.time, "meta", lt)
-        if l.pending:
-            w.ins("    信箱\\" + l.folder, "meta", lt)
+        if l.pending or l.box or l.lane:
+            w.ins("    " + l.rel_folder, "meta", lt)
         w.nl()
         if opened:
             w.blocks(l.blocks, indent=True)
             w.nl()
 
+    def _resolve_box(self, name: str) -> tuple[str, int]:
+        """把信箱文件夹名 / 收件人文本解析成 (显示名, agent 下标)。
+
+        匹配到 agent 就用正式大名（旧文件夹 DSH / Kai 也归到 DeepSeek Harness / WorkBuddy）；
+        匹配不到就原样显示。
+        """
+        raw = str(name or "").strip()
+        if not raw:
+            return "", -1
+        i = self._agent_idx(raw)
+        if i >= 0:
+            return self._agent_name(i), i
+        i = agents_mod.free_text_agent_index(raw, self.agents)
+        if i >= 0:
+            return self._agent_name(i), i
+        return raw, -1
+
+    def _mail_groups(self, letters, archived: bool = False, boxes=()):
+        """按 收件人（Agent）→ 对话线 分组。
+
+        返回 [(显示名, agent下标, [(对话线, [信…]), …]), …]；
+        有 agent 的按名单顺序排，未匹配的按名字排，未分收件人的垫底。
+        """
+        order: list[str] = []
+        info: dict[str, dict] = {}
+
+        def ensure(label: str, idx: int) -> dict:
+            if label not in info:
+                info[label] = {"idx": idx, "lanes": {}}
+                order.append(label)
+            elif info[label]["idx"] < 0 and idx >= 0:
+                info[label]["idx"] = idx
+            return info[label]
+
+        if not archived:
+            for box, lanes in boxes or ():
+                label, idx = self._resolve_box(box)
+                if not label:
+                    continue
+                g = ensure(label, idx)
+                for lane in lanes or ():
+                    g["lanes"].setdefault(lane, [])
+        for l in letters:
+            raw = (l.box or l.receiver) if archived else (l.box or "")
+            label, idx = self._resolve_box(raw)
+            if not label:
+                label, idx = "（未分收件人）", -1
+            g = ensure(label, idx)
+            g["lanes"].setdefault(l.lane or "", []).append(l)
+
+        def box_key(label: str):
+            idx = info[label]["idx"]
+            if idx >= 0:
+                return (0, idx, "")
+            if label == "（未分收件人）":
+                return (2, 0, "")
+            return (1, 0, label)
+
+        out = []
+        for label in sorted(order, key=box_key):
+            lanes = info[label]["lanes"]
+            lane_items = [(lane, lanes[lane]) for lane in sorted(lanes)]
+            out.append((label, info[label]["idx"], lane_items))
+        return out
+
+    def _render_mail_groups(self, w: Doc, groups):
+        for label, idx, lanes in groups:
+            n_box = sum(len(ls) for _lane, ls in lanes)
+            w.ins("● ", f"dot_ag{idx}" if idx >= 0 else "dot_other")
+            w.ins(label, f"mb_ag{idx}" if idx >= 0 else "mb_other")
+            w.ins(f"  ·  {n_box} 封", "meta")
+            w.nl()
+            if not n_box:
+                w.ins("    （没有待读的信）", "meta")
+                w.nl()
+                continue
+            for lane, ls in lanes:
+                if not ls:
+                    continue
+                if lane:
+                    w.ins("    " + lane + f"  ·  {len(ls)} 封", "mail_lane")
+                    w.nl()
+                for l in ls:
+                    self._render_letter(w, l)
+        return
+
     def _render_mail(self, w: Doc):
-        """信箱栏目 = 待读（还没读走的信）；读过的信分到左侧「已读」栏目。"""
+        """信箱栏目 = 待读：按 收件人（Agent）→ 对话线 分组。"""
         d = self.data
         letters = d.pending
         w.ins("待读", "h2")
         w.ins(f"    信箱里还没被读走的信 · {len(letters)} 封", "meta")
         w.nl()
-        if not letters:
+        groups = self._mail_groups(letters, archived=False, boxes=getattr(d, "mail_boxes", ()))
+        if not groups:
             w.ins("没有待读的信。", "para")
             w.nl()
         else:
-            for l in letters:
-                self._render_letter(w, l)
-        w.ins("读过的信在左侧「已读」栏目（读完移到 已读\\ 存档，保留原文件名、不删）。", "meta")
+            self._render_mail_groups(w, groups)
+        w.ins("读过的信在左侧「已读」栏目（读完按原收件人和对话线移到 已读\\ 存档，保留原文件名、不删）。", "meta")
         w.nl()
 
     def _render_read(self, w: Doc):
-        """已读栏目 = 读过的信存档，默认折叠，点信头展开看原文。"""
+        """已读栏目 = 读过的信存档，按收件人 → 对话线 分组，默认折叠，点信头展开看原文。"""
         d = self.data
         letters = d.read
         w.ins("已读存档", "h2")
@@ -3605,8 +3695,8 @@ class App:
             w.ins("（还没有已读的信）", "para")
             w.nl()
             return
-        for l in letters:
-            self._render_letter(w, l)
+        groups = self._mail_groups(letters, archived=True)
+        self._render_mail_groups(w, groups)
 
     def _render_logs(self, w: Doc):
         d = self.data

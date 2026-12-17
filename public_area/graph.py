@@ -338,7 +338,7 @@ def build_graph(d, agents: list[dict]) -> Graph:
     for l in letters:
         for a, b in _letter_pairs(l, nodes, kws, agents):
             sender = l.sender or "（未署名）"
-            recv = l.receiver or ("信箱\\" + l.folder if getattr(l, "pending", False) else "（未写收件人）")
+            recv = l.receiver or (l.rel_folder if getattr(l, "pending", False) else "（未写收件人）")
             push(
                 a,
                 b,

@@ -41,20 +41,35 @@ class Topic:
 @dataclass
 class Letter:
     file: str
-    folder: str          # "Kai" / "DSH"（待读）或 "已读"
-    sender: str
-    receiver: str
-    time: str
-    subject: str
+    box: str = ""         # 收件人（Agent）文件夹名，如 "WorkBuddy"；旧式已读平铺为空
+    lane: str = ""        # 对话线子文件夹名，如 "毕设线"；没分线为空
+    sender: str = ""
+    receiver: str = ""
+    time: str = ""
+    subject: str = ""
     blocks: list[dict] = field(default_factory=list)
+    archived: bool = False
+
+    @property
+    def folder(self) -> str:
+        """收件人文件夹（待读）或「已读」（存档）；保留旧字段名给调用方用。"""
+        return READ_DIR if self.archived else self.box
+
+    @property
+    def rel_folder(self) -> str:
+        """相对数据目录的所在文件夹，如 信箱\\WorkBuddy\\毕设线 / 已读 / 已读\\WorkBuddy。"""
+        base = READ_DIR if self.archived else MAIL_DIR
+        parts = [p for p in (self.box, self.lane) if p]
+        return base + ("\\" + "\\".join(parts) if parts else "")
 
     @property
     def key(self) -> str:
-        return self.folder + "/" + self.file
+        parts = [p for p in (self.box, self.lane, self.file) if p]
+        return ("已读/" if self.archived else "信箱/") + "/".join(parts)
 
     @property
     def pending(self) -> bool:
-        return self.folder != READ_DIR
+        return not self.archived
 
 
 @dataclass
@@ -86,6 +101,8 @@ class PublicData:
 
     pending: list[Letter] = field(default_factory=list)
     read: list[Letter] = field(default_factory=list)
+    # 信箱下现有的收件人文件夹与对话线子文件夹（含空的，给界面显示分组用）
+    mail_boxes: list[tuple[str, list[str]]] = field(default_factory=list)
 
     logs: list[LogMonth] = field(default_factory=list)
 
@@ -134,25 +151,18 @@ def signature(src: Path | None, docs=()) -> tuple:
         if p.is_file():
             add(p)
 
-    dirs: list[Path] = []
-    for sub in (LOG_DIR, READ_DIR):
-        d = src / sub
-        if d.is_dir():
-            dirs.append(d)
-    mail_root = src / MAIL_DIR
-    if mail_root.is_dir():  # 信箱下每个子文件夹 = 某个成员的信箱（名字不限）
-        try:
-            dirs.extend(sorted(p for p in mail_root.iterdir() if p.is_dir()))
-        except OSError:
-            pass
-    for d in dirs:
-        try:
-            names = sorted(os.listdir(d))
-        except OSError:
-            continue
-        for name in names:
-            if name.lower().endswith(".md"):
-                add(d / name)
+    def walk_md(d: Path) -> None:
+        if not d.is_dir():
+            return
+        for cur, dirs, files in os.walk(d):
+            dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+            for name in sorted(files):
+                if name.lower().endswith(".md"):
+                    add(Path(cur) / name)
+
+    # 日志（平铺）、已读与信箱（按 Agent / 对话线 分层，兼容旧平铺）都收进来
+    for sub in (LOG_DIR, READ_DIR, MAIL_DIR):
+        walk_md(src / sub)
 
     return tuple(items)
 
@@ -246,7 +256,8 @@ def _split_row(row: str) -> list[str]:
     return [c.strip() for c in s.split("|")]
 
 
-def parse_letter(path: Path, folder: str) -> Letter:
+def parse_letter(path: Path, folder: str = "", lane: str = "", archived: bool = False) -> Letter:
+    """解析一封信。folder 是收件人（Agent）文件夹名；lane 是对话线子文件夹名。"""
     raw = read_text(path)
     meta: dict[str, str] = {}
     body = raw
@@ -280,40 +291,98 @@ def parse_letter(path: Path, folder: str) -> Letter:
 
     return Letter(
         file=path.name,
-        folder=folder,
+        box=folder or "",
+        lane=lane or "",
         sender=meta.get("from", ""),
         receiver=meta.get("to", ""),
         time=meta.get("time", ""),
         subject=meta.get("subject", ""),
         blocks=parse_blocks(body.strip()),
+        archived=bool(archived),
     )
 
 
+def _subdirs(d: Path) -> list[Path]:
+    try:
+        return sorted(
+            p for p in d.iterdir() if p.is_dir() and not p.name.startswith(".")
+        )
+    except OSError:
+        return []
+
+
+def _md_files(d: Path) -> list[Path]:
+    try:
+        return sorted(p for p in d.glob("*.md") if p.is_file())
+    except OSError:
+        return []
+
+
+def _safe_letter(p: Path, folder: str = "", lane: str = "", archived: bool = False) -> Letter | None:
+    try:
+        return parse_letter(p, folder, lane, archived)
+    except OSError:
+        return None
+
+
+def collect_mail_boxes(src: Path) -> list[tuple[str, list[str]]]:
+    """信箱目录树：[(收件人文件夹名, [对话线子文件夹名…]), …]（含空的）。"""
+    out: list[tuple[str, list[str]]] = []
+    mail_root = src / MAIL_DIR
+    if not mail_root.is_dir():
+        return out
+    for box in _subdirs(mail_root):
+        if box.name == READ_DIR:  # 旧结构：信箱\已读
+            continue
+        out.append((box.name, [p.name for p in _subdirs(box)]))
+    return out
+
+
 def collect_mail(src: Path) -> tuple[list[Letter], list[Letter]]:
+    """收集待读与已读的信。
+
+    新结构：信箱\\<收件人 Agent>\\[<对话线>\\]信.md；已读\\<收件人 Agent>\\[<对话线>\\]信.md。
+    旧结构（信箱\\Kai\\信.md、已读\\信.md、信箱\\已读\\信.md）照样认。
+    """
     pending: list[Letter] = []
     read_list: list[Letter] = []
+
     mail_root = src / MAIL_DIR
     if mail_root.is_dir():
-        # 信箱下任意子文件夹都是待读（文件夹名 = 收件人），不写死成员名
-        try:
-            boxes = sorted(p for p in mail_root.iterdir() if p.is_dir())
-        except OSError:
-            boxes = []
-        for d in boxes:
-            # 兼容旧结构：信箱下若还有「已读」子文件夹，里面的信归入已读，不算待读
-            bucket = read_list if d.name == READ_DIR else pending
-            for p in sorted(d.glob("*.md")):
-                try:
-                    bucket.append(parse_letter(p, d.name))
-                except OSError:
-                    continue
-    d = src / READ_DIR
-    if d.is_dir():
-        for p in sorted(d.glob("*.md")):
-            try:
-                read_list.append(parse_letter(p, READ_DIR))
-            except OSError:
+        for box in _subdirs(mail_root):
+            if box.name == READ_DIR:  # 旧结构：信箱\已读 子文件夹算已读
+                for p in _md_files(box):
+                    l = _safe_letter(p, "", "", archived=True)
+                    if l:
+                        read_list.append(l)
                 continue
+            for p in _md_files(box):  # 直接放在收件人文件夹下（没分对话线）
+                l = _safe_letter(p, box.name, "", archived=False)
+                if l:
+                    pending.append(l)
+            for lane in _subdirs(box):  # 再下一层 = 对话线
+                for p in _md_files(lane):
+                    l = _safe_letter(p, box.name, lane.name, archived=False)
+                    if l:
+                        pending.append(l)
+
+    read_root = src / READ_DIR
+    if read_root.is_dir():
+        for p in _md_files(read_root):  # 旧式平铺已读
+            l = _safe_letter(p, "", "", archived=True)
+            if l:
+                read_list.append(l)
+        for box in _subdirs(read_root):
+            for p in _md_files(box):
+                l = _safe_letter(p, box.name, "", archived=True)
+                if l:
+                    read_list.append(l)
+            for lane in _subdirs(box):
+                for p in _md_files(lane):
+                    l = _safe_letter(p, box.name, lane.name, archived=True)
+                    if l:
+                        read_list.append(l)
+
     pending.sort(key=lambda x: (x.time, x.file), reverse=True)
     read_list.sort(key=lambda x: (x.time, x.file), reverse=True)
     return pending, read_list
@@ -389,9 +458,12 @@ def load(src: Path) -> PublicData:
         ) = parse_registry(read_text(reg_file))
 
     d.pending, d.read = collect_mail(src)
-    # 日志里的发言人：已知名字 + 成员名（公告板小节标题 / 信箱文件夹 / 信件收发人）
+    d.mail_boxes = collect_mail_boxes(src)
+    # 日志里的发言人：已知名字 + 成员名（公告板小节标题 / 信箱收件人 / 信件收发人）
     speakers = {s.title for s in d.sections}
-    speakers.update(l.folder for l in d.pending if l.folder != READ_DIR)
+    speakers.update(l.box for l in d.pending if l.box)
+    for box, _lanes in d.mail_boxes:
+        speakers.add(box)
     for l in (*d.pending, *d.read):
         speakers.update(x for x in (l.sender, l.receiver) if x)
     d.logs = parse_logs(src / LOG_DIR, tuple(sorted(speakers)))

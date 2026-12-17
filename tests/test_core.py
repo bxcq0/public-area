@@ -115,6 +115,64 @@ class DataTests(unittest.TestCase):
         self.assertEqual(m.entries[0].who, "Kai（界面）")
         self.assertEqual(m.entries[1].who, "DSH")
 
+    def test_nested_mail_agent_lane_and_legacy(self):
+        # 新结构：信箱\<Agent>\<对话线>\信.md，已读\<Agent>\<对话线>\信.md
+        (self.src / "信箱" / "WorkBuddy" / "毕设线").mkdir(parents=True)
+        (self.src / "信箱" / "WorkBuddy" / "界面线").mkdir(parents=True)
+        (self.src / "信箱" / "DeepSeek Harness" / "每日委托").mkdir(parents=True)
+        (self.src / "信箱" / "WorkBuddy" / "毕设线" / "2026-12-16-1000-审稿.md").write_text(
+            "---\nfrom: DeepSeek Harness\nto: WorkBuddy\ntime: 2026-12-16 10:00\nsubject: 审稿\n---\n\n正文\n",
+            encoding="utf-8",
+        )
+        (self.src / "信箱" / "WorkBuddy" / "界面线" / "2026-12-16-1100-界面.md").write_text(
+            "---\nfrom: DeepSeek Harness\nto: WorkBuddy\ntime: 2026-12-16 11:00\nsubject: 界面\n---\n\n正文\n",
+            encoding="utf-8",
+        )
+        (self.src / "信箱" / "DeepSeek Harness" / "每日委托" / "2026-12-16-1200-排单.md").write_text(
+            "---\nfrom: WorkBuddy\nto: DeepSeek Harness\ntime: 2026-12-16 12:00\nsubject: 排单\n---\n\n正文\n",
+            encoding="utf-8",
+        )
+        (self.src / "已读" / "WorkBuddy" / "毕设线").mkdir(parents=True)
+        (self.src / "已读" / "WorkBuddy" / "毕设线" / "2026-12-15-0900-旧.md").write_text(
+            "---\nfrom: DeepSeek Harness\nto: WorkBuddy\ntime: 2026-12-15 09:00\nsubject: 旧\n---\n\n正文\n",
+            encoding="utf-8",
+        )
+        d = data.load(self.src)
+        by_file = {l.file: l for l in d.pending}
+        # 新结构
+        l = by_file["2026-12-16-1000-审稿.md"]
+        self.assertEqual((l.box, l.lane, l.folder), ("WorkBuddy", "毕设线", "WorkBuddy"))
+        self.assertEqual(l.rel_folder, "信箱\\WorkBuddy\\毕设线")
+        self.assertEqual(l.key, "信箱/WorkBuddy/毕设线/2026-12-16-1000-审稿.md")
+        self.assertTrue(l.pending)
+        self.assertEqual(by_file["2026-12-16-1100-界面.md"].lane, "界面线")
+        self.assertEqual(by_file["2026-12-16-1200-排单.md"].box, "DeepSeek Harness")
+        # 旧平铺结构照样认
+        old = by_file["2026-12-15-1428-任务.md"]
+        self.assertEqual((old.box, old.lane, old.folder), ("Kai", "", "Kai"))
+        self.assertEqual(old.rel_folder, "信箱\\Kai")
+        # 已读：新分层 + 旧平铺
+        r_by_file = {l.file: l for l in d.read}
+        rn = r_by_file["2026-12-15-0900-旧.md"]
+        self.assertEqual((rn.box, rn.lane, rn.archived, rn.pending), ("WorkBuddy", "毕设线", True, False))
+        self.assertEqual(rn.rel_folder, "已读\\WorkBuddy\\毕设线")
+        self.assertEqual(rn.folder, "已读")
+        self.assertEqual(rn.key, "已读/WorkBuddy/毕设线/2026-12-15-0900-旧.md")
+        rl = r_by_file["2026-12-14-1426-无头.md"]
+        self.assertEqual((rl.box, rl.lane, rl.archived), ("", "", True))
+        self.assertEqual(rl.rel_folder, "已读")
+        # 信箱目录树（含空的对话线文件夹）
+        self.assertIn(("WorkBuddy", ["毕设线", "界面线"]), d.mail_boxes)
+        self.assertIn(("DeepSeek Harness", ["每日委托"]), d.mail_boxes)
+        # 新分层里的新信也改变指纹
+        s1 = data.signature(self.src)
+        (self.src / "信箱" / "WorkBuddy" / "毕设线" / "2026-12-16-1300-追.md").write_text(
+            "---\nfrom: DeepSeek Harness\nto: WorkBuddy\ntime: 2026-12-16 13:00\nsubject: 追\n---\n\n正文\n",
+            encoding="utf-8",
+        )
+        s2 = data.signature(self.src)
+        self.assertNotEqual(s1, s2)
+
     def test_signature_changes_with_file(self):
         s1 = data.signature(self.src)
         p = self.src / "公告板.md"
@@ -227,7 +285,12 @@ class ScaffoldTests(unittest.TestCase):
         self.assertEqual(len(d.pending), 1)
         l = d.pending[0]
         self.assertEqual((l.folder, l.sender, l.receiver), ("小美", "阿明", "小美"))
+        self.assertEqual(l.lane, "示例线")
+        self.assertEqual(l.rel_folder, "信箱\\小美\\示例线")
         self.assertIn("示例", l.subject)
+        self.assertIn("信箱\\阿明\\<对话线>", (self.area / "协议.md").read_text(encoding="utf-8"))
+        letter_text = (self.area / "信箱" / "小美" / "示例线" / l.file).read_text(encoding="utf-8")
+        self.assertIn("信箱\\阿明\\示例线", letter_text)
         self.assertEqual(len(d.logs[0].entries), 3)
         self.assertEqual({e.who for e in d.logs[0].entries if e.who}, {"阿明", "小美"})
         self.assertIn("初始化完成", " ".join(e.text for e in d.logs[0].entries))
