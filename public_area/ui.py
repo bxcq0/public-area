@@ -1,14 +1,16 @@
-"""Tkinter 界面：可自定义的侧边栏栏目 + 只读文档卡片 + 设置页 + 自动监听刷新。
+"""Tkinter 界面：左侧目录树（真实文件夹/文件）+ 只读文档卡片 + 设置页 + 自动监听刷新。
 
 平时只读：不改数据目录、不发网络请求；写入只有两处明确的用户动作：
   「新建…」在空文件夹里生成骨架（scaffold.py）；
-  「添加栏目」填了不存在的文件名时新建一个空文档页。
-配置与栏目布局写在用户目录（config.py / layout.py）。
+  右键「新建文档…」在指定文件夹下新建一个空 .md。
+本机配置（展开状态 / agent 配色 / 图谱位置）写在用户目录（config.py / layout.py）。
 """
 from __future__ import annotations
 
 import math
+import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -16,21 +18,28 @@ import webbrowser
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import colorchooser, filedialog, font as tkfont, messagebox, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 from . import __version__
 from . import agents as agents_mod
-from . import config, data, graph as graph_mod, layout, scaffold, theme
+from . import config, data, graph as graph_mod, layout, scaffold, theme, tree
 from .data import PublicData
 from .markdown import inline_tokens, parse_blocks, strip_frontmatter
 
 VIEW_INFO = {
     "board": ("公告板", "谁在做什么、在等什么 —— 人类可读的总状态"),
     "registry": ("登记表", "每个话题：谁在管、做到哪、下一步、记录在哪"),
-    "mail": ("信箱", "待读的交接信；读完移到 已读\\，在左侧「已读」栏目看存档"),
+    "mail": ("信箱", "待读的交接信；读完按原收件人和对话线移到 已读\\ 存档"),
+    "mailbox": ("信箱", "该收件人的待读信"),
+    "lane": ("信箱", "该对话线的待读信"),
     "read": ("已读", "读过的信存档，保留原文件名、不删"),
+    "readbox": ("已读", "该收件人的已读存档"),
+    "readlane": ("已读", "该对话线的已读存档"),
     "logs": ("日志", "每天做的事留一行流水，新的在上"),
-    "graph": ("关系图谱", "点 = 对话，线 = 联系；点节点看它负责什么，点线看两段对话之间聊了什么"),
+    "logmonth": ("日志", "该月流水，新的在上"),
+    "folder": ("文件夹", ""),
+    "doc": ("文档", "Markdown 文档"),
+    "graph": ("关系图谱", "点 = 对话线，线 = 联系；点节点看它负责什么，点线看两段对话之间聊了什么"),
 }
 POLL_MS = 1500
 
@@ -46,41 +55,52 @@ def find_matches(text: str, needle: str) -> list[tuple[int, int]]:
 # 小部件
 # --------------------------------------------------------------------------
 
-class NavItem(tk.Frame):
-    """侧边栏的一个栏目行：点击切换、拖动换位、双击原地改名。"""
+class TreeItem(tk.Frame):
+    """侧栏目录树的一行：文件夹（点箭头展开/收起，点名字看聚合视图）或文件（点名字看内容）。"""
 
-    def __init__(self, master, key: str, title: str, fonts: dict):
+    def __init__(self, master, node, depth: int, expanded: bool, fonts: dict, S):
         super().__init__(master, cursor="hand2")
-        self.key = key
-        self.title = title
-        self.fonts = fonts
+        self.rel = node.rel
+        self.node = node
         self.active = False
         self.hover = False
-        self.entry: tk.Entry | None = None
-        self.ent_var: tk.StringVar | None = None
-        self.on_edit_done = None
-        self._edit_done = False
         self._pal = None
 
         self.ind = tk.Frame(self, width=3)
         self.ind.pack(side="left", fill="y")
-        shown = title if len(title) <= 10 else title[:9] + "…"
-        self.lbl = tk.Label(self, text=shown, font=fonts["nav"], anchor="w", padx=12, pady=7)
-        self.lbl.pack(side="left", fill="x", expand=True)
-        self.cnt = tk.Label(self, text="", font=fonts["small"], anchor="e", padx=12)
+        pad = S(4) + depth * S(13)
+        arrow = ("▾" if expanded else "▸") if node.is_dir else " "
+        self.arrow = tk.Label(self, text=arrow, font=fonts["small"], width=2, anchor="center", pady=7)
+        self.arrow.pack(side="left", padx=(pad, 0))
+        label = node.label
+        if node.kind == "letter":
+            # 信的文件名是 日期-时间-主题：侧栏里只显示主题部分，深层的信也分得清
+            m = re.match(r"^\d{4}-\d{2}-\d{2}-\d{4}-(.+)$", label)
+            if m:
+                label = m.group(1)
+            maxlen = max(7, 16 - depth * 2)
+        else:
+            maxlen = max(8, 18 - depth * 2)
+        shown = label if len(label) <= maxlen else label[: maxlen - 1] + "…"
+        fnt = fonts["sub_bold"] if node.is_dir else fonts["sub"]
+        self.lbl = tk.Label(self, text=shown, font=fnt, anchor="w", padx=2, pady=7)
+        self.cnt = tk.Label(self, text="", font=fonts["small"], anchor="e", padx=6)
+        # 先 pack 右侧计数，再让标题占剩余宽度，免得太长的名字把计数挤没
         self.cnt.pack(side="right")
+        self.lbl.pack(side="left", fill="x", expand=True)
 
-        for w in (self, self.lbl, self.cnt, self.ind):
+        for w in (self, self.lbl, self.cnt, self.ind, self.arrow):
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
 
-    def bind_nav(self, on_press, on_motion, on_release, on_menu=None):
+    def bind_tree(self, on_select, on_toggle, on_menu):
         for w in (self, self.lbl, self.cnt, self.ind):
-            w.bind("<ButtonPress-1>", lambda e: on_press(self.key, e))
-            w.bind("<B1-Motion>", lambda e: on_motion(self.key, e))
-            w.bind("<ButtonRelease-1>", lambda e: on_release(self.key, e))
-            if on_menu is not None:
-                w.bind("<Button-3>", lambda e: on_menu(self.key, e))
+            w.bind("<Button-1>", lambda e: on_select(self.rel))
+            w.bind("<Button-3>", lambda e: on_menu(self.rel, e))
+        if self.node.is_dir:
+            self.arrow.configure(cursor="hand2")
+            self.arrow.bind("<Button-1>", lambda e: on_toggle(self.rel))
+            self.arrow.bind("<Button-3>", lambda e: on_menu(self.rel, e))
 
     def _enter(self, _e):
         self.hover = True
@@ -101,114 +121,21 @@ class NavItem(tk.Frame):
         self.active = active
         self._paint()
 
-    def begin_edit(self, on_done):
-        """把标题换成输入框，回车 / 失焦确认，Esc 取消；on_done(text 或 None)。"""
-        if self.entry is not None:
-            self.entry.focus_set()
-            return
-        pal = self._pal
-        if pal is None:
-            return
-        self._edit_done = False
-        self.on_edit_done = on_done
-        self.lbl.pack_forget()
-        self.ent_var = tk.StringVar(value=self.title)
-        e = tk.Entry(
-            self,
-            textvariable=self.ent_var,
-            font=self.fonts["nav"],
-            bg=pal["panel_hover"],
-            fg=pal["ink"],
-            insertbackground=pal["ink"],
-            relief="flat",
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=pal["accent"],
-            highlightcolor=pal["accent"],
-            selectbackground=pal["sel"],
-            selectforeground=pal["ink"],
-        )
-        e.pack(side="left", fill="x", expand=True, padx=(8, 6), ipady=4)
-        e.bind("<Enter>", self._enter)
-        e.bind("<Leave>", self._leave)
-        e.bind("<Return>", lambda ev: self.finish_edit())
-        e.bind("<Escape>", lambda ev: self.finish_edit(cancel=True))
-        e.bind("<FocusOut>", lambda ev: self.finish_edit())
-        self.entry = e
-        e.focus_set()
-        e.select_range(0, "end")
-        e.icursor("end")
-
-    def finish_edit(self, cancel: bool = False):
-        if self.entry is None or self._edit_done:
-            return
-        self._edit_done = True
-        ent, self.entry = self.entry, None
-        text = None if cancel else (self.ent_var.get() if self.ent_var is not None else "")
-        cb, self.on_edit_done = self.on_edit_done, None
-        try:
-            ent.destroy()
-        except tk.TclError:
-            pass
-        if self.winfo_exists():
-            self.lbl.pack(side="left", fill="x", expand=True)
-            self._paint()
-        if cb is not None:
-            cb(text)
-
     def _paint(self):
         pal = self._pal
         if pal is None:
             return
         if self.active:
-            bg, fg, ind, cnt = pal["accent_soft"], pal["accent"], pal["accent"], pal["accent"]
+            bg, fg, ind, cnt, arr = pal["accent_soft"], pal["accent"], pal["accent"], pal["accent"], pal["accent"]
         elif self.hover:
-            bg, fg, ind, cnt = pal["panel_hover"], pal["ink"], pal["sidebar"], pal["muted"]
+            bg, fg, ind, cnt, arr = pal["panel_hover"], pal["ink"], pal["sidebar"], pal["muted"], pal["ink2"]
         else:
-            bg, fg, ind, cnt = pal["sidebar"], pal["ink2"], pal["sidebar"], pal["muted"]
+            bg, fg, ind, cnt, arr = pal["sidebar"], pal["ink2"], pal["sidebar"], pal["muted"], pal["muted"]
         self.config(bg=bg)
         self.lbl.config(bg=bg, fg=fg)
         self.cnt.config(bg=bg, fg=cnt)
         self.ind.config(bg=ind)
-
-
-class AddNavItem(tk.Frame):
-    """侧边栏末尾的「＋ 新增栏目」行。"""
-
-    def __init__(self, master, command, fonts: dict, on_menu=None):
-        super().__init__(master, cursor="hand2")
-        self.command = command
-        self.hover = False
-        self._pal = None
-        self.lbl = tk.Label(self, text="＋  新增栏目", font=fonts["sub"], anchor="w", padx=12, pady=7)
-        self.lbl.pack(fill="x")
-        for w in (self, self.lbl):
-            w.bind("<Button-1>", lambda e: self.command())
-            w.bind("<Enter>", self._enter)
-            w.bind("<Leave>", self._leave)
-            if on_menu is not None:
-                w.bind("<Button-3>", lambda e: on_menu(e))
-
-    def _enter(self, _e):
-        self.hover = True
-        self._paint()
-
-    def _leave(self, _e):
-        self.hover = False
-        self._paint()
-
-    def style(self, pal: dict):
-        self._pal = pal
-        self._paint()
-
-    def _paint(self):
-        pal = self._pal
-        if pal is None:
-            return
-        bg = pal["panel_hover"] if self.hover else pal["sidebar"]
-        fg = pal["ink"] if self.hover else pal["muted"]
-        self.config(bg=bg)
-        self.lbl.config(bg=bg, fg=fg)
+        self.arrow.config(bg=bg, fg=arr)
 
 
 class FlatButton(tk.Label):
@@ -361,8 +288,10 @@ class App:
         self.error: str | None = None
         self.sig: tuple | None = None
         self.sync_kind = "idle"          # ok / err / idle
-        self.current = "board"
-        self.views: list[dict] = layout.default_views()
+        self.current = ""
+        self.tree: list = []
+        self.expanded: set[str] = set()
+        self.nav_n = 0
         self.settings_open = False
         self.settings_frame: tk.Frame | None = None
         self.open_letters: set[str] = set()
@@ -385,34 +314,6 @@ class App:
         self._find_needle = ""
         self._find_hits: list[tuple[int, int]] = []
         self._find_idx = -1
-
-        # 侧边栏交互状态：拖动换位 / 双击改名 / 末尾 ＋ 新增
-        self.add_item: AddNavItem | None = None
-        self._press_key: str | None = None
-        self._press_xy = (0, 0)
-        self._drag_key: str | None = None
-        self._drag_orig = -1
-        self._drag_pos = -1
-        self._drag_h = 0
-        self._drag_src_order: list[str] = []
-        self._drag_gap: tk.Frame | None = None
-        self._drag_other_geo: dict[str, tuple[int, int]] = {}
-        self._drag_cur_y: dict[str, float] = {}
-        self._drag_target_y: dict[str, float] = {}
-        self._nav_anim_job = None
-        self._drag_ghost: tk.Toplevel | None = None
-        self._drag_ghost_alpha = 0.0
-        self._drag_ghost_w = 0
-        self._ghost_job = None
-        self._ghost_fading: tk.Toplevel | None = None
-        self._ghost_fade_alpha = 0.0
-        self._ghost_fade_job = None
-        self._rename_item: NavItem | None = None
-        self._last_click: tuple[str, float] = ("", 0.0)
-        self._add_editing = False
-        self._add_box: tk.Frame | None = None
-        self._add_entry: tk.Entry | None = None
-        self._add_msg: tk.Label | None = None
 
         # 关系图谱
         self.graph_frame: tk.Frame | None = None
@@ -443,7 +344,8 @@ class App:
         self._style()
 
         self._graph_pos = layout.get_graph_pos(self.cfg, self.data_dir) if self.data_dir is not None else {}
-        self.views = self._views_for_dir()
+        self.expanded = layout.get_expanded(self.cfg, self.data_dir) if self.data_dir is not None else set()
+        self.tree = []
         self._ensure_current()
         self._rebuild_nav()
         self._show_view_meta()
@@ -516,9 +418,24 @@ class App:
         self.brand_title = tk.Label(btxt, text="交接台", font=self.fonts["h2"], anchor="w")
         self.brand_title.pack(fill="x")
 
-        self.nav_frame = tk.Frame(self.side)
-        self.nav_frame.pack(fill="x", padx=self.S(12))
-        self.navs: dict[str, NavItem] = {}
+        # 目录树放在可滚动的画布里（展开 已读 等大文件夹时侧栏可上下滚）
+        self.nav_holder = tk.Frame(self.side)
+        self.nav_holder.pack(fill="both", expand=True, padx=self.S(8))
+        self.nav_canvas = tk.Canvas(self.nav_holder, highlightthickness=0, bd=0, takefocus=0)
+        self.nav_vbar = ttk.Scrollbar(
+            self.nav_holder, orient="vertical", command=self._nav_scroll_cmd, style="Area.Vertical.TScrollbar"
+        )
+        self.nav_canvas.configure(yscrollcommand=self.nav_vbar.set)
+        self.nav_vbar.pack(side="right", fill="y")
+        self.nav_canvas.pack(side="left", fill="both", expand=True)
+        self.nav_frame = tk.Frame(self.nav_canvas)
+        self._nav_win = self.nav_canvas.create_window((0, 0), window=self.nav_frame, anchor="nw")
+        self.nav_frame.bind("<Configure>", self._on_nav_inner_configure)
+        self.nav_canvas.bind("<Configure>", self._on_nav_canvas_configure)
+        self.nav_canvas.bind("<Button-3>", self._nav_bg_menu)
+        self.nav_frame.bind("<Button-3>", self._nav_bg_menu)
+        self._nav_bar_visible = True
+        self.navs: dict[str, TreeItem] = {}
 
         self.bottom = tk.Frame(self.side)
         self.bottom.pack(side="bottom", fill="x", padx=self.S(18), pady=(self.S(8), self.S(16)))
@@ -595,8 +512,6 @@ class App:
         self.root.bind("<Control-R>", lambda e: self.manual_refresh())
         self.root.bind("<Control-f>", lambda e: self.open_find())
         self.root.bind("<Control-F>", lambda e: self.open_find())
-        # 侧栏空白处右键：新增栏目 / 恢复默认布局
-        self.nav_frame.bind("<Button-3>", self._nav_bg_menu)
 
     def _scroll_text(self, *args):
         self.text.yview(*args)
@@ -643,6 +558,9 @@ class App:
     def _on_wheel(self, e):
         if self.settings_open:
             self._scroll_settings_wheel(e)
+            return
+        if self._in_sidebar(getattr(e, "widget", None)):
+            self._scroll_nav_wheel(e)
             return
         if self._graph_active():
             return
@@ -711,11 +629,10 @@ class App:
         btxt.configure(bg=pal["sidebar"])
         self.brand_eyebrow.configure(bg=pal["sidebar"], fg=pal["muted"])
         self.brand_title.configure(bg=pal["sidebar"], fg=pal["ink"])
+        self.nav_canvas.configure(bg=pal["sidebar"])
         self.nav_frame.configure(bg=pal["sidebar"])
         for item in self.navs.values():
             item.style(pal)
-        if self.add_item is not None:
-            self.add_item.style(pal)
 
         self.bottom.configure(bg=pal["sidebar"])
         self.status_dot.master.configure(bg=pal["sidebar"])
@@ -829,6 +746,7 @@ class App:
         T("bold_h3", font=f["bold_h3"], foreground=pal["ink"])
         T("code", font=f["mono"], background=pal["code_bg"], foreground=pal["code_fg"])
         T("link", foreground=pal["accent"], underline=True)
+        T("doclink", foreground=pal["accent"], underline=True)
 
         T("meta", font=f["small"], foreground=pal["muted"])
         T("arrow", font=f["body"], foreground=pal["accent"])
@@ -988,447 +906,197 @@ class App:
         else:
             self.sync_lbl.config(fg=pal["muted"], text="● 未连接")
 
-    # ---------------- 栏目（视图） ----------------
-
-    def _views_for_dir(self) -> list[dict]:
-        views = layout.default_views() if self.data_dir is None else layout.get_layout(self.cfg, self.data_dir)
-        if not self.graph_enabled:
-            views = [v for v in views if v.get("kind") != "graph"]
-        return views
+    # ---------------- 左侧目录树 ----------------
 
     def _ensure_current(self):
-        keys = [layout.view_key(v) for v in self.views]
-        if self.current not in keys:
-            self.current = keys[0] if keys else "board"
+        """当前选中项：还在树里就保留；否则回落到 公告板.md / 第一个节点 / 空。"""
+        if self.current == "@graph" and self.graph_enabled:
+            return
+        keys = [n.rel for n in tree.flatten(self.tree)]
+        if self.current in keys:
+            return
+        if data.BOARD_FILE in keys:
+            self.current = data.BOARD_FILE
+        elif keys:
+            self.current = keys[0]
+        else:
+            self.current = ""
 
-    def _view_by_key(self, key: str) -> dict | None:
-        for v in self.views:
-            if layout.view_key(v) == key:
-                return v
+    def _node_by_rel(self, rel: str):
+        if not rel or rel == "@graph":
+            return None
+        return tree.find_node(self.tree, rel)
+
+    def _find_letter(self, rel: str):
+        if self.data is None:
+            return None
+        for l in (*self.data.pending, *self.data.read):
+            if l.key == rel:
+                return l
         return None
 
-    def _doc_files(self) -> list[str]:
-        return [v["file"] for v in self.views if v.get("kind") == "doc" and v.get("file")]
+    def _pending_under(self, rel: str):
+        prefix = rel + "/"
+        return [l for l in self.data.pending if l.key.startswith(prefix)] if self.data else []
 
-    def _rebuild_nav(self):
-        self._cancel_nav_anim()
-        self._destroy_drag_ghost()
+    def _read_under(self, rel: str):
+        prefix = rel + "/"
+        return [l for l in self.data.read if l.key.startswith(prefix)] if self.data else []
+
+    def _nav_scroll_cmd(self, *args):
         try:
-            self.nav_frame.pack_propagate(True)
+            self.nav_canvas.yview(*args)
+            self._nav_clamp_scroll()
         except tk.TclError:
             pass
+
+    def _nav_clamp_scroll(self):
+        cv = self.nav_canvas
+        try:
+            bbox = cv.bbox("all")
+            content_h = (bbox[3] - bbox[1]) if bbox else 0
+            view_h = max(1, cv.winfo_height())
+            if content_h <= view_h:
+                cv.yview_moveto(0.0)
+                return
+            top, _bot = cv.yview()
+            max_top = max(0.0, 1.0 - view_h / float(content_h))
+            if top < 0.0:
+                cv.yview_moveto(0.0)
+            elif top > max_top + 1e-6:
+                cv.yview_moveto(max_top)
+        except tk.TclError:
+            pass
+
+    def _on_nav_inner_configure(self, _e=None):
+        cv = self.nav_canvas
+        try:
+            req_h = max(1, self.nav_frame.winfo_reqheight())
+            view_h = max(1, cv.winfo_height())
+            need = req_h > view_h
+            if need != getattr(self, "_nav_bar_visible", True):
+                self._nav_bar_visible = need
+                if need:
+                    self.nav_vbar.pack(side="right", fill="y", before=self.nav_canvas)
+                else:
+                    self.nav_vbar.pack_forget()
+            cv.configure(
+                scrollregion=(0, 0, max(1, cv.winfo_width()), req_h if need else view_h)
+            )
+            self._nav_clamp_scroll()
+        except tk.TclError:
+            pass
+
+    def _on_nav_canvas_configure(self, e=None):
+        try:
+            w = e.width if e is not None else self.nav_canvas.winfo_width()
+            self.nav_canvas.itemconfigure(self._nav_win, width=w)
+            self._on_nav_inner_configure()
+        except tk.TclError:
+            pass
+
+    def _in_sidebar(self, w) -> bool:
+        try:
+            cur = w
+            while cur is not None:
+                if cur is self.side:
+                    return True
+                cur = cur.master
+        except Exception:
+            pass
+        return False
+
+    def _scroll_nav_wheel(self, e):
+        try:
+            cv = self.nav_canvas
+            bbox = cv.bbox("all")
+            content_h = (bbox[3] - bbox[1]) if bbox else 0
+            view_h = max(1, cv.winfo_height())
+            if content_h <= view_h:
+                return
+            delta = getattr(e, "delta", 0)
+            if not delta:
+                return
+            steps = -int(delta / 120) or (-1 if delta > 0 else 1)
+            top, _bot = cv.yview()
+            max_top = max(0.0, 1.0 - view_h / float(content_h))
+            new_top = min(max_top, max(0.0, top + steps * 48.0 / float(content_h)))
+            cv.yview_moveto(new_top)
+        except tk.TclError:
+            pass
+
+    def _rebuild_nav(self):
+        """按当前目录树 + 展开状态重建左侧栏（保留滚动位置）。"""
+        try:
+            old_top = self.nav_canvas.yview()[0]
+        except tk.TclError:
+            old_top = 0.0
         for ch in self.nav_frame.winfo_children():
             ch.destroy()
         self.navs = {}
-        self.add_item = None
-        self._add_editing = False
-        self._add_box = self._add_entry = self._add_msg = None
-        self._drag_gap = None
-        self._drag_key = None
-        self._drag_orig = -1
-        self._drag_pos = -1
-        self._drag_cur_y = {}
-        self._drag_target_y = {}
-        self._drag_other_geo = {}
-        self._rename_item = None
-        for v in self.views:
-            key = layout.view_key(v)
-            item = NavItem(self.nav_frame, key, v["title"], self.fonts)
-            item.pack(fill="x", pady=self.S(1))
-            item.bind_nav(self._nav_press, self._nav_motion, self._nav_release, self._nav_menu)
+
+        def add(nodes, depth):
+            for n in nodes:
+                expanded = n.is_dir and n.rel in self.expanded
+                item = TreeItem(self.nav_frame, n, depth, expanded, self.fonts, self.S)
+                item.pack(fill="x", pady=self.S(1))
+                item.bind_tree(self._tree_select, self._tree_toggle, self._tree_menu)
+                item.style(self.pal)
+                self.navs[n.rel] = item
+                if expanded and n.children:
+                    add(n.children, depth + 1)
+
+        add(self.tree, 0)
+        if self.graph_enabled:
+            g = tree.TreeNode(rel="@graph", name="关系图谱", is_dir=False, kind="graph")
+            item = TreeItem(self.nav_frame, g, 0, False, self.fonts, self.S)
+            item.pack(fill="x", pady=(self.S(6), self.S(1)))
+            item.bind_tree(self._tree_select, self._tree_toggle, self._tree_menu)
             item.style(self.pal)
-            self.navs[key] = item
-        self.add_item = AddNavItem(self.nav_frame, self._begin_add, self.fonts, on_menu=self._add_menu)
-        self.add_item.pack(fill="x", pady=(self.S(2), 0))
-        self.add_item.style(self.pal)
+            self.navs["@graph"] = item
+        self._update_nav_counts()
+        try:
+            self.nav_frame.update_idletasks()
+            self._on_nav_canvas_configure()
+            self.nav_canvas.yview_moveto(old_top)
+            self._nav_clamp_scroll()
+        except tk.TclError:
+            pass
 
-    # ---------------- 侧边栏：点击 / 拖动换位 / 双击改名 / ＋ 新增 ----------------
+    def _tree_select(self, rel: str):
+        if rel in self.navs:
+            self.show_view(rel)
 
-    def _finish_active_rename(self):
-        item = self._rename_item
-        if item is not None and item.entry is not None:
-            item.finish_edit()
-
-    def _nav_press(self, key: str, e):
-        self._cancel_add()
-        if self._rename_item is not None:
-            self._finish_active_rename()
-        self._press_key = key
-        self._press_xy = (e.x_root, e.y_root)
-        self._drag_key = None
-        self._drag_orig = next((i for i, v in enumerate(self.views) if layout.view_key(v) == key), -1)
-        self._drag_pos = self._drag_orig
-
-    def _nav_motion(self, key: str, e):
-        if self._press_key != key:
+    def _tree_toggle(self, rel: str):
+        if rel not in self.navs:
             return
-        if self._drag_key is None:
-            dx = abs(e.x_root - self._press_xy[0])
-            dy = abs(e.y_root - self._press_xy[1])
-            if dx < self.S(5) and dy < self.S(5):
-                return
-            if self._drag_orig < 0 or self.add_item is None:
-                return
-            self._begin_drag(key, e)
-        self._drag_move(e)
-
-    def _nav_release(self, key: str, e):
-        if self._press_key != key:
-            return
-        self._press_key = None
-        if self._drag_key == key:
-            src, pos = self._drag_orig, self._drag_pos
-            self._finish_drag()
-            self._last_click = ("", 0.0)
-            self._drop_view(src, pos)
-            return
-        now = time.monotonic()
-        lk, lt = self._last_click
-        if lk == key and now - lt < 0.5:
-            self._last_click = ("", 0.0)
-            self._begin_rename(key)
+        if rel in self.expanded:
+            self.expanded.discard(rel)
         else:
-            self._last_click = (key, now)
-            self.show_view(key)
+            self.expanded.add(rel)
+        self._save_expanded()
+        self._rebuild_nav()
 
-    # ---- 拖动换位：拖起的行变成半透明浮卡跟手走，其余行平滑让路 ----
+    def _save_expanded(self):
+        if self.data_dir is not None:
+            layout.set_expanded(self.cfg, self.data_dir, self.expanded)
+            config.save_config(self.cfg)
 
-    def _cancel_nav_anim(self):
-        if self._nav_anim_job is not None:
-            try:
-                self.root.after_cancel(self._nav_anim_job)
-            except tk.TclError:
-                pass
-            self._nav_anim_job = None
+    def _expand_to(self, rel: str):
+        dirs = {n.rel for n in tree.flatten(self.tree) if n.is_dir}
+        for a in tree.ancestors(rel):
+            if a in dirs:
+                self.expanded.add(a)
 
-    def _destroy_drag_ghost(self):
-        if self._ghost_job is not None:
-            try:
-                self.root.after_cancel(self._ghost_job)
-            except tk.TclError:
-                pass
-            self._ghost_job = None
-        g = self._drag_ghost
-        self._drag_ghost = None
-        self._drag_ghost_alpha = 0.0
-        if g is not None:
-            try:
-                g.destroy()
-            except tk.TclError:
-                pass
+    def _expand_all(self):
+        self.expanded = {n.rel for n in tree.flatten(self.tree) if n.is_dir}
+        self._save_expanded()
+        self._rebuild_nav()
 
-    def _make_drag_ghost(self, item: NavItem):
-        """拖动时跟着鼠标的半透明浮层（淡入）。"""
-        pal, S = self.pal, self.S
-        self._destroy_drag_ghost()
-        w = max(S(120), self.nav_frame.winfo_width())
-        self._drag_ghost_w = w
-        g = tk.Toplevel(self.root)
-        g.withdraw()
-        g.overrideredirect(True)
-        g.configure(
-            bg=pal["accent_soft"], highlightthickness=1,
-            highlightbackground=pal["accent"], highlightcolor=pal["accent"],
-        )
-        try:
-            g.attributes("-topmost", True)
-            g.attributes("-alpha", 0.0)
-        except tk.TclError:
-            pass
-        inner = tk.Frame(g, bg=pal["accent_soft"])
-        inner.pack(fill="both", expand=True)
-        tk.Frame(inner, bg=pal["accent"], width=S(3)).pack(side="left", fill="y")
-        title = item.title if len(item.title) <= 10 else item.title[:9] + "…"
-        tk.Label(
-            inner, text=title, font=self.fonts["nav"], fg=pal["accent"],
-            bg=pal["accent_soft"], anchor="w", padx=S(12),
-        ).pack(side="left", fill="both", expand=True)
-        cnt_txt = item.cnt.cget("text")
-        if cnt_txt:
-            tk.Label(
-                inner, text=cnt_txt, font=self.fonts["small"], fg=pal["accent"],
-                bg=pal["accent_soft"], anchor="e", padx=S(12),
-            ).pack(side="right", fill="y")
-        self._drag_ghost = g
-        self._drag_ghost_alpha = 0.0
-        g.deiconify()
-        self._fade_in_ghost()
-
-    def _fade_in_ghost(self):
-        g = self._drag_ghost
-        if g is None:
-            return
-
-        def tick():
-            self._ghost_job = None
-            if self._drag_ghost is not g or not g.winfo_exists():
-                return
-            a = min(0.84, self._drag_ghost_alpha + 0.14)
-            self._drag_ghost_alpha = a
-            try:
-                g.attributes("-alpha", a)
-            except tk.TclError:
-                pass
-            if a < 0.84:
-                self._ghost_job = self.root.after(14, tick)
-
-        self._ghost_job = self.root.after(14, tick)
-
-    def _fade_out_drag_ghost(self):
-        g = self._drag_ghost
-        if g is None:
-            return
-        if self._ghost_job is not None:
-            try:
-                self.root.after_cancel(self._ghost_job)
-            except tk.TclError:
-                pass
-            self._ghost_job = None
-        self._drag_ghost = None
-        if self._ghost_fade_job is not None:
-            try:
-                self.root.after_cancel(self._ghost_fade_job)
-            except tk.TclError:
-                pass
-            self._ghost_fade_job = None
-        if self._ghost_fading is not None and self._ghost_fading is not g:
-            try:
-                self._ghost_fading.destroy()
-            except tk.TclError:
-                pass
-        self._ghost_fading = g
-        self._ghost_fade_alpha = self._drag_ghost_alpha
-        self._ghost_fade_tick()
-
-    def _ghost_fade_tick(self):
-        self._ghost_fade_job = None
-        g = self._ghost_fading
-        if g is None or not g.winfo_exists():
-            self._ghost_fading = None
-            return
-        a = max(0.0, self._ghost_fade_alpha - 0.17)
-        self._ghost_fade_alpha = a
-        try:
-            g.attributes("-alpha", a)
-        except tk.TclError:
-            pass
-        if a > 0.02:
-            self._ghost_fade_job = self.root.after(14, self._ghost_fade_tick)
-        else:
-            try:
-                g.destroy()
-            except tk.TclError:
-                pass
-            self._ghost_fading = None
-
-    def _begin_drag(self, key: str, e):
-        item = self.navs.get(key)
-        add = self.add_item
-        if item is None or add is None:
-            return
-        self._drag_key = key
-        self._last_click = ("", 0.0)
-        self._drag_src_order = [layout.view_key(v) for v in self.views]
-        self._drag_pos = self._drag_orig
-        self.root.update_idletasks()
-        pal, S = self.pal, self.S
-        h = max(S(20), item.winfo_height())
-        self._drag_h = h
-        item_y = item.winfo_y()
-        geo: dict[str, tuple[int, int]] = {}
-        for k, w in self.navs.items():
-            if k == key:
-                continue
-            geo[k] = (w.winfo_y(), max(S(20), w.winfo_height()))
-        self._drag_other_geo = geo
-        add_y, add_h = add.winfo_y(), max(S(20), add.winfo_height())
-        nav_h = self.nav_frame.winfo_height()
-
-        # 先全部退出 pack，改成 place 定位：之后可以平滑滑到新位置
-        for w in self.navs.values():
-            w.pack_forget()
-        add.pack_forget()
-        try:
-            self.nav_frame.pack_propagate(False)
-            self.nav_frame.configure(height=nav_h)
-        except tk.TclError:
-            pass
-
-        # 原来的位置放一个等高的空位槽（其余行为它让路）
-        gap = tk.Frame(
-            self.nav_frame, bg=pal["accent_soft"],
-            highlightthickness=1, highlightbackground=pal["accent"],
-        )
-        self._drag_gap = gap
-        self._drag_cur_y = {}
-        for k, w in self.navs.items():
-            if k == key:
-                continue
-            y, hh = geo[k]
-            self._drag_cur_y[k] = float(y)
-            w.place(x=0, y=y, relwidth=1.0, height=hh)
-        self._drag_cur_y["__gap__"] = float(item_y)
-        gap.place(x=0, y=item_y, relwidth=1.0, height=h)
-        self._drag_cur_y["__add__"] = float(add_y)
-        add.place(x=0, y=add_y, relwidth=1.0, height=add_h)
-        self._drag_target_y = dict(self._drag_cur_y)
-
-        self._make_drag_ghost(item)
-        self._float_drag(e.y_root)
-
-    def _drag_widget(self, key: str):
-        if key == "__gap__":
-            return self._drag_gap
-        if key == "__add__":
-            return self.add_item
-        return self.navs.get(key)
-
-    def _float_drag(self, y_root: float):
-        g = self._drag_ghost
-        if g is None or not g.winfo_exists():
-            return
-        try:
-            top = self.nav_frame.winfo_rooty()
-            left = self.nav_frame.winfo_rootx()
-            nav_h = self.nav_frame.winfo_height()
-        except tk.TclError:
-            return
-        h = self._drag_h
-        y = y_root - top - h / 2
-        y = max(0.0, min(float(max(0, nav_h - h)), y))
-        try:
-            g.geometry(f"{self._drag_ghost_w}x{h}+{int(left)}+{int(top + y)}")
-        except tk.TclError:
-            pass
-
-    def _apply_drag_layout(self, pos: int):
-        S = self.S
-        others = [k for k in self._drag_src_order if k != self._drag_key and k in self._drag_other_geo]
-        pos = max(0, min(len(others), pos))
-        order = others[:pos] + ["__gap__"] + others[pos:]
-        targets: dict[str, float] = {}
-        y = float(S(1))
-        spacing = float(S(2))
-        for k in order:
-            h = self._drag_h if k == "__gap__" else self._drag_other_geo[k][1]
-            targets[k] = y
-            y += h + spacing
-        if "__add__" in self._drag_cur_y:
-            targets["__add__"] = y - spacing + float(S(3))
-        self._drag_target_y = targets
-        self._start_nav_anim()
-
-    def _start_nav_anim(self):
-        if self._nav_anim_job is None:
-            self._nav_anim_tick()
-
-    def _nav_anim_tick(self):
-        self._nav_anim_job = None
-        remaining = False
-        for k, y in list(self._drag_cur_y.items()):
-            ty = self._drag_target_y.get(k, y)
-            d = ty - y
-            if abs(d) > 0.35:
-                y += d * 0.38
-                if abs(ty - y) <= 0.4:
-                    y = ty
-                else:
-                    remaining = True
-            else:
-                y = ty
-            self._drag_cur_y[k] = y
-            w = self._drag_widget(k)
-            if w is not None:
-                try:
-                    w.place_configure(y=int(round(y)))
-                except tk.TclError:
-                    pass
-        if remaining:
-            self._nav_anim_job = self.root.after(15, self._nav_anim_tick)
-
-    def _drag_move(self, e):
-        if self._drag_gap is None:
-            return
-        self._float_drag(e.y_root)
-        try:
-            top = self.nav_frame.winfo_rooty()
-            cy = e.y_root - top
-            others = [k for k in self._drag_src_order if k != self._drag_key and k in self._drag_other_geo]
-            pos = 0
-            y = float(self.S(1))
-            spacing = float(self.S(2))
-            for k in others:
-                h = self._drag_other_geo[k][1]
-                if cy > y + h / 2:
-                    pos += 1
-                y += h + spacing
-            if pos != self._drag_pos:
-                self._drag_pos = pos
-                self._apply_drag_layout(pos)
-        except tk.TclError:
-            pass
-
-    def _finish_drag(self):
-        k = self._drag_key
-        self._drag_key = None
-        self._drag_orig = -1
-        self._drag_pos = -1
-        self._cancel_nav_anim()
-        if self._drag_gap is not None:
-            try:
-                self._drag_gap.destroy()
-            except tk.TclError:
-                pass
-            self._drag_gap = None
-        self._fade_out_drag_ghost()
-        if k:
-            item = self.navs.get(k)
-            if item is not None:
-                try:
-                    item.configure(cursor="hand2")
-                    item.lbl.configure(cursor="hand2")
-                except tk.TclError:
-                    pass
-
-    def _drop_view(self, src: int, pos: int):
-        if not (0 <= src < len(self.views)) or pos < 0:
-            self._rebuild_nav()
-            return
-        # pos 是「去掉被拖项后的插入位置」；换成 move_view 的语义（原列表里插到第几项之前）
-        target = pos + 1 if pos >= src else pos
-        new = layout.move_view(self.views, src, target)
-        if [layout.view_key(v) for v in new] == [layout.view_key(v) for v in self.views]:
-            # 位置没变：不用重排数据，只把被取出的行放回原处（重建一遍最稳）
-            self._rebuild_nav()
-            self._update_chrome()
-            self._show_view_meta()
-            return
-        self.views = new
-        self._apply_views(refresh=True)
-
-    def _begin_rename(self, key: str):
-        self._cancel_add()
-        self._finish_active_rename()
-        item = self.navs.get(key)
-        if item is None:
-            return
-        self._rename_item = item
-        item.begin_edit(lambda text: self._rename_done(key, text))
-
-    def _rename_done(self, key: str, text):
-        self._rename_item = None
-        if text is None:
-            return
-        t = text.strip()
-        if not t:
-            return
-        v = self._view_by_key(key)
-        if v is None or t == v["title"]:
-            return
-        v["title"] = t
-        self._apply_views(refresh=True)
-
-    # ---- 侧栏右键菜单：重命名 / 移除栏目 / 恢复默认布局 ----
+    def _collapse_all(self):
+        self.expanded = set()
+        self._save_expanded()
+        self._rebuild_nav()
 
     def _popup_menu(self, e, items):
         pal = self.pal
@@ -1453,223 +1121,179 @@ class App:
             except tk.TclError:
                 pass
 
-    def _nav_dismiss(self):
-        self._finish_active_rename()
-        self._cancel_add()
-
-    def _nav_menu(self, key: str, e):
-        self._nav_dismiss()
-        v = self._view_by_key(key)
-        if v is None:
+    def _open_in_explorer(self, rel: str = "", select: bool = False):
+        if self.data_dir is None:
             return
-        title = v.get("title", "")
-        short = title if len(title) <= 8 else title[:7] + "…"
-        self._popup_menu(e, [
-            ("重命名", lambda k=key: self._begin_rename(k)),
-            (f"移除栏目「{short}」", lambda k=key: self._remove_view(k)),
-            None,
-            ("恢复默认布局", self._restore_default_layout),
-        ])
-
-    def _add_menu(self, e):
-        self._nav_dismiss()
-        self._popup_menu(e, [
-            ("新增栏目", self._begin_add),
-            None,
-            ("恢复默认布局", self._restore_default_layout),
-        ])
+        p = self.data_dir if not rel else self.data_dir.joinpath(*rel.split("/"))
+        try:
+            if sys.platform == "win32":
+                if select and p.is_file():
+                    subprocess.Popen(["explorer", "/select,", str(p)])
+                else:
+                    target = p if p.is_dir() else p.parent
+                    os.startfile(str(target))  # type: ignore[attr-defined]
+            else:
+                webbrowser.open((p.parent if p.is_file() else p).as_uri())
+        except Exception as exc:
+            messagebox.showwarning("打不开", f"{type(exc).__name__}: {exc}", parent=self.root)
 
     def _nav_bg_menu(self, e):
-        self._nav_dismiss()
         self._popup_menu(e, [
-            ("新增栏目", self._begin_add),
+            ("新建文档…", lambda: self._begin_new_doc("")),
             None,
-            ("恢复默认布局", self._restore_default_layout),
+            ("展开全部", self._expand_all),
+            ("全部折叠", self._collapse_all),
+            None,
+            ("在资源管理器中打开", lambda: self._open_in_explorer("")),
+            ("刷新", self.manual_refresh),
         ])
 
-    def _remove_view(self, key: str):
-        v = self._view_by_key(key)
-        if v is None:
+    def _tree_menu(self, rel: str, e):
+        node = self._node_by_rel(rel)
+        if rel == "@graph":
+            self._popup_menu(e, [("在设置里可开关关系图谱", lambda: None)])
             return
-        remaining = [x for x in self.views if layout.view_key(x) != key]
-        if not remaining:
-            messagebox.showinfo(
-                "移除栏目",
-                "左侧至少保留一个栏目。可以先在末尾「＋ 新增栏目」加一个，再移除这个。",
-                parent=self.root,
+        if node is None:
+            self._popup_menu(e, [("刷新", self.manual_refresh)])
+            return
+        if node.is_dir:
+            self._popup_menu(e, [
+                ("新建文档…", lambda r=rel: self._begin_new_doc(r)),
+                None,
+                ("展开全部", self._expand_all),
+                ("全部折叠", self._collapse_all),
+                None,
+                ("在资源管理器中打开", lambda r=rel: self._open_in_explorer(r)),
+                ("刷新", self.manual_refresh),
+            ])
+        else:
+            self._popup_menu(e, [
+                ("在资源管理器中显示", lambda r=rel: self._open_in_explorer(r, select=True)),
+                ("刷新", self.manual_refresh),
+            ])
+
+    def _begin_new_doc(self, parent_rel: str = ""):
+        """在指定文件夹（空 = 数据目录根）下新建一个空 .md 文档。只建空骨架，不覆盖已有文件。"""
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return
+        where = parent_rel.replace("/", "\\") if parent_rel else "数据目录"
+        raw = simpledialog.askstring(
+            "新建文档",
+            f"在「{where}」下新建 Markdown 文档\n填文件名（可省略 .md），例如：备忘.md",
+            parent=self.root,
+        )
+        if raw is None:
+            return
+        name = raw.strip()
+        if not name:
+            return
+        if any(ch in name for ch in '/\\:*?"<>|') or ".." in name:
+            messagebox.showwarning("文件名不对", '只填文件名，不要带路径或符号 \\ / : * ? " < > |。', parent=self.root)
+            return
+        if not name.lower().endswith(".md"):
+            name += ".md"
+        rel = (parent_rel + "/" if parent_rel else "") + name
+        p = self.data_dir.joinpath(*rel.split("/"))
+        if p.exists():
+            if p.is_file():
+                self._expand_to(rel)
+                self._save_expanded()
+                self._rebuild_nav()
+                self.show_view(rel)
+            else:
+                messagebox.showwarning("同名文件夹", f"这里已经有一个叫「{name}」的文件夹了，换个文件名吧。", parent=self.root)
+            return
+        try:
+            p.write_text(f"# {name[:-3]}\n\n", encoding="utf-8", newline="\n")
+        except OSError as exc:
+            messagebox.showerror(
+                "没建成", f"没能在下面这个位置新建文档：\n{p}\n\n{type(exc).__name__}: {exc}", parent=self.root
             )
             return
-        if key == "graph":
-            self.graph_enabled = False
-            self.cfg["graph_enabled"] = False
-            self._reset_graph_state()
-        if self.current == key:
-            self.current = layout.view_key(remaining[0])
-        if self.data_dir is None:
-            self.views = remaining
-            self._ensure_current()
-            self._rebuild_nav()
-            self._update_chrome()
-            self._show_view_meta()
-            self.render(keep_scroll=False)
-            return
-        layout.hide_view(self.cfg, self.data_dir, key)
-        self._apply_views(refresh=True)
+        self._expand_to(rel)
+        self._save_expanded()
+        self.current = rel
+        self.reload(keep_scroll=False)
 
-    def _restore_default_layout(self):
-        if self.data_dir is None:
-            views = layout.default_views()
-            if not self.graph_enabled:
-                views = [x for x in views if x.get("kind") != "graph"]
-            self.views = views
-            self._ensure_current()
-            self._rebuild_nav()
-            self._update_chrome()
-            self._show_view_meta()
-            self.render(keep_scroll=False)
-            return
-        self.views = layout.reset_layout(self.cfg, self.data_dir)
-        self._ensure_current()
-        self._apply_views(refresh=True)
-
-    def _begin_add(self):
-        if self.data_dir is None:
-            messagebox.showinfo("新增栏目", "先打开一个数据目录，再新增栏目。", parent=self.root)
-            return
-        if self._add_editing:
-            if self._add_entry is not None:
-                self._add_entry.focus_set()
-            return
-        self._finish_active_rename()
-        self._cancel_add()
-        add = self.add_item
-        if add is None or not add.winfo_exists():
-            return
-        pal, f, S = self.pal, self.fonts, self.S
-        self._add_editing = True
-        add.pack_forget()
-        box = tk.Frame(self.nav_frame, bg=pal["sidebar"])
-        box.pack(fill="x", pady=(S(2), 0))
-        ent = tk.Entry(
-            box,
-            font=f["sub"],
-            bg=pal["panel_hover"],
-            fg=pal["ink"],
-            insertbackground=pal["ink"],
-            relief="flat",
-            bd=0,
-            highlightthickness=1,
-            highlightbackground=pal["accent"],
-            highlightcolor=pal["accent"],
-            selectbackground=pal["sel"],
-            selectforeground=pal["ink"],
-        )
-        ent.pack(fill="x", ipady=S(4))
-        msg = tk.Label(box, text="", font=f["small"], fg=pal["err"], bg=pal["sidebar"], anchor="w", justify="left", wraplength=S(196))
-        hint = tk.Label(
-            box,
-            text="回车确认 · Esc 取消\n新名字会新建 名字.md",
-            font=f["small"],
-            fg=pal["muted"],
-            bg=pal["sidebar"],
-            anchor="w",
-            justify="left",
-            wraplength=S(196),
-        )
-        hint.pack(fill="x", pady=(S(3), 0))
-        self._add_box, self._add_entry, self._add_msg = box, ent, msg
-        ent.bind("<Return>", lambda ev: self._commit_add())
-        ent.bind("<Escape>", lambda ev: self._cancel_add())
-        ent.bind("<FocusOut>", lambda ev: self._on_add_focus_out())
-        ent.focus_set()
-
-    def _on_add_focus_out(self):
-        if not self._add_editing or self._add_entry is None:
-            return
-        if not self._add_entry.get().strip():
-            self._cancel_add()
-
-    def _show_add_error(self, msg: str):
-        if self._add_msg is None or self._add_entry is None:
-            return
-        self._add_msg.config(text=msg)
-        if not self._add_msg.winfo_ismapped():
-            self._add_msg.pack(fill="x", pady=(self.S(3), 0), after=self._add_entry)
-        self._add_entry.focus_set()
-
-    def _commit_add(self):
-        if not self._add_editing or self._add_entry is None:
-            return
-        raw = self._add_entry.get().strip()
-        if not raw:
-            self._cancel_add()
-            return
-        view, err = self._make_doc_view(raw)
-        if view is None:
-            self._show_add_error(err)
-            return
-        self._add_editing = False
-        key = layout.view_key(view)
-        layout.unhide_view(self.cfg, self.data_dir, key)  # 之前移除过同名文档栏目：加回来就取消移除标记
-        self.views.append(view)
-        self.current = key
-        self._leave_settings()
-        self._apply_views(refresh=False)
-
-    def _cancel_add(self):
-        if not self._add_editing:
-            return
-        self._add_editing = False
-        box, self._add_box, self._add_entry, self._add_msg = self._add_box, None, None, None
-        if box is not None:
-            try:
-                box.destroy()
-            except tk.TclError:
-                pass
-        add = self.add_item
-        try:
-            if add is not None and add.winfo_exists() and not add.winfo_ismapped():
-                add.pack(fill="x", pady=(self.S(2), 0))
-        except tk.TclError:
-            pass
+    def _node_title_sub(self) -> tuple[str, str]:
+        """当前选中节点 → 顶部大标题 + 小副标题。"""
+        rel = self.current
+        if rel == "@graph":
+            return VIEW_INFO["graph"]
+        node = self._node_by_rel(rel)
+        if node is None:
+            return "", ""
+        kind = node.kind
+        if kind in ("board", "registry", "mail", "read", "logs"):
+            return VIEW_INFO[kind]
+        disp_rel = rel.replace("/", "\\")
+        if kind == "doc":
+            return node.label, f"文档 · {disp_rel} · Markdown"
+        if kind == "folder":
+            return node.label, f"文件夹 · {disp_rel} · {len(node.children)} 项"
+        if kind in ("mailbox", "lane", "readbox", "readlane"):
+            parts = rel.split("/")
+            top, box = parts[0], parts[1]
+            lane = parts[2] if len(parts) > 2 else ""
+            disp, _idx = self._resolve_box(box)
+            if top == data.MAIL_DIR:
+                n = len(self._pending_under(rel))
+                sub = f"信箱 · {disp} · {lane} · {n} 封待读" if lane else f"信箱 · {disp} · {n} 封待读"
+            else:
+                n = len(self._read_under(rel))
+                sub = f"已读存档 · {disp} · {lane} · {n} 封" if lane else f"已读存档 · {disp} · {n} 封"
+            return (lane or disp or node.label), sub
+        if kind == "letter":
+            l = self._find_letter(rel)
+            if l is not None:
+                direction = (l.sender or "?") + (" → " + l.receiver if l.receiver else "")
+                return (l.subject or l.file), (direction + " · " + l.time).strip(" ·")
+            return node.label, f"信件 · {disp_rel}"
+        if kind == "logmonth":
+            m = next((x for x in (self.data.logs if self.data else []) if x.month == node.label), None)
+            return node.label, f"日志 · {len(m.entries) if m else 0} 条 · 新的在上"
+        return node.label, disp_rel
 
     def _show_view_meta(self):
         if self.settings_open:
             self.title_lbl.config(text="设置")
             self.sub_lbl.config(text="数据目录 · Agent 配色 · 功能 · 主题色 · 外观")
         else:
-            v = self._view_by_key(self.current) or (self.views[0] if self.views else None)
-            if v is None:
-                self.title_lbl.config(text="")
-                self.sub_lbl.config(text="")
-            elif v["kind"] == "doc":
-                self.title_lbl.config(text=v["title"])
-                self.sub_lbl.config(text=f"文档 · {v['file']} · 数据目录根下的 Markdown")
-            else:
-                _, sub = VIEW_INFO.get(v["kind"], ("", ""))
-                self.title_lbl.config(text=v["title"])
-                self.sub_lbl.config(text=sub)
+            title, sub = self._node_title_sub()
+            self.title_lbl.config(text=title)
+            self.sub_lbl.config(text=sub)
         for k, item in self.navs.items():
             item.set_active((not self.settings_open) and k == self.current)
         self._paint_settings_btn()
 
-    def _apply_views(self, refresh: bool = True):
-        self.views = layout.normalize_views(self.views)
-        self.views = layout.filter_hidden(self.cfg, self.data_dir, self.views)
-        if not self.graph_enabled:
-            self.views = [v for v in self.views if v.get("kind") != "graph"]
-        self._ensure_current()
-        if self.data_dir is not None:
-            layout.set_layout(self.cfg, self.data_dir, self.views)
-            config.save_config(self.cfg)
-        self._rebuild_nav()
-        self._update_chrome()
-        self._show_view_meta()
-        if self.settings_open:
-            if refresh and self.settings_frame is not None:
-                self._refresh_settings()
-        else:
-            self.render(keep_scroll=True)
+    def _update_nav_counts(self):
+        """侧栏每行右侧的小计数（按节点类型给：节/项/待读/封/条/点）。"""
+        d = self.data
+        for rel, item in self.navs.items():
+            node = self._node_by_rel(rel)
+            text = ""
+            if rel == "@graph":
+                if d is not None:
+                    try:
+                        text = f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点"
+                    except Exception:
+                        text = ""
+            elif d is not None and node is not None:
+                k = node.kind
+                if k == "board":
+                    text = f"{len(d.sections)} 节"
+                elif k == "registry":
+                    text = f"{len(d.topics)} 项"
+                elif k in ("mail", "mailbox", "lane"):
+                    text = f"{len(self._pending_under(rel))} 待读"
+                elif k in ("read", "readbox", "readlane"):
+                    text = f"{len(self._read_under(rel))} 封"
+                elif k == "logs":
+                    text = f"{d.log_count} 条"
+                elif k == "logmonth":
+                    m = next((x for x in d.logs if x.month == node.label), None)
+                    text = f"{len(m.entries) if m else 0} 条"
+            item.set_count(text)
 
     # ---------------- 设置页 ----------------
 
@@ -1682,8 +1306,6 @@ class App:
     def open_settings(self):
         if self.settings_open:
             return
-        self._cancel_add()
-        self._finish_active_rename()
         self.settings_open = True
         self._hide_find_visual()
         if self.settings_frame is None:
@@ -1729,7 +1351,7 @@ class App:
         foot.pack(side="bottom", fill="x", padx=S(30), pady=(S(8), S(14)))
         tk.Label(
             foot,
-            text=f"v{__version__} · 资料留在本地数据目录，不进代码仓库；除「新建」「添加新文档」外不改动文件",
+            text=f"v{__version__} · 资料留在本地数据目录，不进代码仓库；除「新建」「新建文档」外不改动文件",
             font=f["small"],
             fg=pal["muted"],
             bg=pal["panel"],
@@ -1844,7 +1466,7 @@ class App:
         gb.pack(side="left")
         tk.Label(
             wrap,
-            text="关系图谱默认关闭，按需打开。打开后左侧出现「关系图谱」栏目（点 = 对话线，线 = 联系）；关着时不显示、也不在后台推导。",
+            text="关系图谱默认关闭，按需打开。打开后左侧出现「关系图谱」入口（点 = 对话线，线 = 联系）；关着时不显示、也不在后台推导。",
             font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
         ).pack(fill="x", pady=(S(6), 0))
 
@@ -1873,7 +1495,7 @@ class App:
             self._mk_btn(row, "恢复默认橙色", lambda: self.set_accent(""), padx=10, pady=3).pack(side="right")
         tk.Label(
             wrap,
-            text="选中栏目、链接、主按钮、「●」圆点等强调色会一起换；浅色 / 深色主题会自动调好对比度，太浅或太暗时自动压深 / 提亮。",
+            text="选中项、链接、主按钮、「●」圆点等强调色会一起换；浅色 / 深色主题会自动调好对比度，太浅或太暗时自动压深 / 提亮。",
             font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
         ).pack(fill="x", pady=(S(6), 0))
 
@@ -1925,33 +1547,6 @@ class App:
 
         if len(self.agents) > 1:
             self._mk_btn(row, "移除", lambda idx=i: self._remove_agent(idx), padx=10, pady=2).pack(side="right")
-
-    def _make_doc_view(self, raw: str) -> tuple[dict | None, str]:
-        """校验并（必要时）新建文档，返回 (栏目 dict, "") 或 (None, 错误提示)。"""
-        if self.data_dir is None:
-            return None, "还没有打开数据目录。"
-        raw = (raw or "").strip()
-        if not raw:
-            return None, "先填文档文件名，例如：备忘.md"
-        name = raw
-        if any(ch in name for ch in '/\\:*?"<>|') or ".." in name:
-            return None, "只填数据目录下的文件名，不要带路径或符号。例如：备忘.md"
-        if not name.lower().endswith(".md"):
-            name += ".md"
-        if name.lower() in (data.BOARD_FILE.lower(), data.REGISTRY_FILE.lower()):
-            return None, f"{name} 已经有专门的栏目了，换一个文件名吧。"
-        if any(v.get("kind") == "doc" and v["file"].lower() == name.lower() for v in self.views):
-            return None, f"「{name}」已经在左侧栏目里了。"
-        stem = name[:-3]
-        p = self.data_dir / name
-        if p.exists() and not p.is_file():
-            return None, f"数据目录里有个同名文件夹「{name}」，换一个文件名吧。"
-        if not p.exists():
-            try:
-                p.write_text(f"# {stem}\n\n", encoding="utf-8", newline="\n")
-            except OSError as exc:
-                return None, f"没能在数据目录里新建 {name}：\n{type(exc).__name__}: {exc}"
-        return {"kind": "doc", "title": stem, "file": name}, ""
 
     # ---------------- 开始页 / 数据目录不见了 / 示例模板 ----------------
 
@@ -2079,7 +1674,6 @@ class App:
             return
         if not self.settings_open and key == self.current:
             return
-        self._cancel_add()
         self.current = key
         self._leave_settings()
         self._show_view_meta()
@@ -2279,8 +1873,9 @@ class App:
         if save:
             self.cfg["data_dir"] = str(self.data_dir)
             config.save_config(self.cfg)
-        self.views = self._views_for_dir()
-        self._ensure_current()
+        self.expanded = layout.get_expanded(self.cfg, self.data_dir)
+        self.current = ""
+        self.tree = []
         self._reset_graph_state()
         self._leave_settings()
         # 换目录 = 换该目录自己的 agent 名单/配色
@@ -2289,6 +1884,7 @@ class App:
         self.known_letters = set()
         self.open_letters = set()
         self.sig = None
+        self._ensure_current()
         self._rebuild_nav()
         self._show_view_meta()
         self.reload(keep_scroll=False)
@@ -2334,23 +1930,18 @@ class App:
         self.set_accent(chosen)
 
     def set_graph_enabled(self, on: bool):
-        """设置里的「关系图谱」开关：关着时左侧不出现图谱栏目，打开后接在末尾。"""
+        """设置里的「关系图谱」开关：关着时左侧不出现图谱入口，打开后在树末尾显示。"""
         on = bool(on)
         if on == self.graph_enabled:
             return
         self.graph_enabled = on
         self.cfg["graph_enabled"] = on
-        if on:
-            layout.unhide_view(self.cfg, self.data_dir, "graph")  # 之前手动移除过图谱栏目：重新打开开关就恢复
-            if not any(v.get("kind") == "graph" for v in self.views):
-                self.views = layout.normalize_views(self.views + [{"kind": "graph", "title": layout.DEFAULT_TITLES["graph"]}])
-        else:
-            self.views = [v for v in self.views if v.get("kind") != "graph"]
+        config.save_config(self.cfg)
+        if not on:
+            if self.current == "@graph":
+                self.current = ""
             self._reset_graph_state()
         self._ensure_current()
-        if self.data_dir is not None:
-            layout.set_layout(self.cfg, self.data_dir, self.views)
-        config.save_config(self.cfg)
         self._rebuild_nav()
         self._update_chrome()
         self._show_view_meta()
@@ -2370,6 +1961,8 @@ class App:
             self.error = None
             self.sig = ()
             self.sync_kind = "idle"
+            self.tree = []
+            self._rebuild_nav()
             self._update_chrome()
             self.render(keep_scroll=False)
             return
@@ -2379,18 +1972,19 @@ class App:
             self.error = None
             self.sig = ()
             self.sync_kind = "missing"
+            self.tree = []
+            self._rebuild_nav()
             self._update_chrome()
             self.render(keep_scroll=False)
             return
 
-        docs = self._doc_files()
         try:
             d = data.load(self.data_dir)
         except Exception as exc:  # 文件正被写入等，下一轮监听或手动刷新会重试
             self.error = f"{type(exc).__name__}: {exc}"
             self.data = None
             try:
-                self.sig = data.signature(self.data_dir, docs)
+                self.sig = data.signature(self.data_dir)
             except Exception:
                 self.sig = None
             self.sync_kind = "err"
@@ -2400,7 +1994,16 @@ class App:
 
         self.error = None
         self.data = d
-        self.sig = data.signature(self.data_dir, docs)
+        self.sig = data.signature(self.data_dir)
+
+        # 同步目录树（文件夹/文件增删改名都会反映）
+        self.tree = tree.build_tree(self.data_dir)
+        valid_dirs = {n.rel for n in tree.flatten(self.tree) if n.is_dir}
+        if not self.expanded <= valid_dirs:
+            self.expanded &= valid_dirs
+            self._save_expanded()
+        self._ensure_current()
+        self._rebuild_nav()
 
         # 新来的待读信默认展开
         for l in d.pending:
@@ -2412,6 +2015,7 @@ class App:
 
         self.sync_kind = "ok"
         self._update_chrome()
+        self._show_view_meta()
         self.render(keep_scroll=keep_scroll)
 
     def _apply_brand(self):
@@ -2426,23 +2030,7 @@ class App:
         self.root.title(f"{name} · 交接台" if name else "交接台")
 
     def _update_chrome(self):
-        d = self.data
-        counts = {}
-        if d is not None:
-            counts = {
-                "board": f"{len(d.sections)} 节",
-                "registry": f"{len(d.topics)} 项",
-                "mail": f"{len(d.pending)} 待读",
-                "read": f"{len(d.read)} 封",
-                "logs": f"{d.log_count} 条",
-            }
-            if self.graph_enabled:
-                counts["graph"] = f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点"
-        for v in self.views:
-            item = self.navs.get(layout.view_key(v))
-            if item is None:
-                continue
-            item.set_count(counts.get(v["kind"], "") if d is not None and v["kind"] != "doc" else "")
+        self._update_nav_counts()
         self._apply_brand()
         if self.sync_kind == "ok":
             self.sync_lbl.config(text="● 已同步 " + time.strftime("%H:%M:%S"))
@@ -2458,7 +2046,7 @@ class App:
         try:
             if self.data_dir is not None:
                 if self.data_dir.is_dir():
-                    sig = data.signature(self.data_dir, self._doc_files())
+                    sig = data.signature(self.data_dir)
                     if sig != self.sig:
                         self.reload(keep_scroll=True)
                 elif self.sync_kind != "missing":
@@ -2472,8 +2060,7 @@ class App:
     def _graph_active(self) -> bool:
         if getattr(self, "settings_open", False):
             return False
-        v = self._view_by_key(getattr(self, "current", ""))
-        return bool(v and v.get("kind") == "graph")
+        return bool(getattr(self, "graph_enabled", False) and getattr(self, "current", "") == "@graph")
 
     def _ensure_graph_ui(self):
         if self.graph_frame is not None:
@@ -3371,6 +2958,15 @@ class App:
         self.text.tag_bind(name, "<Leave>", lambda e: self.text.config(cursor="arrow"))
         return name
 
+    def bind_nav(self, rel: str) -> str:
+        """文档区里的内部链接：点了跳到侧栏对应的节点（文件夹索引里用）。"""
+        name = f"nv{self.nav_n}"
+        self.nav_n += 1
+        self.text.tag_bind(name, "<Button-1>", lambda e, r=rel: self.show_view(r))
+        self.text.tag_bind(name, "<Enter>", lambda e: self.text.config(cursor="hand2"))
+        self.text.tag_bind(name, "<Leave>", lambda e: self.text.config(cursor="arrow"))
+        return name
+
     def toggle_letter(self, key: str):
         if key in self.open_letters:
             self.open_letters.discard(key)
@@ -3392,8 +2988,7 @@ class App:
             self._show_home("missing", self.data_dir)
             return
         self._hide_home()
-        view = self._view_by_key(self.current)
-        if view is not None and view.get("kind") == "graph" and self.error is None:
+        if self.current == "@graph" and self.graph_enabled and self.error is None:
             self._show_graph_ui(True)
             self._hide_find_visual()
             self._draw_graph()
@@ -3412,30 +3007,181 @@ class App:
         t.tag_remove("sel", "1.0", "end")
         self.link_n = 0
         self.letter_n = 0
+        self.nav_n = 0
         w = Doc(self, t)
 
-        view = self._view_by_key(self.current)
+        node = self._node_by_rel(self.current)
         if self.error:
             self._render_error(w)
         elif self.data is None:
             self._render_nodata(w)
-        elif view is None:
-            self._render_nodata(w)
-        elif view["kind"] == "doc":
-            self._render_doc(w, view)
+        elif node is None:
+            self._render_gone(w)
         else:
-            {
-                "board": self._render_board,
-                "registry": self._render_registry,
-                "mail": self._render_mail,
-                "read": self._render_read,
-                "logs": self._render_logs,
-            }[view["kind"]](w)
+            kind = node.kind
+            if kind == "board":
+                self._render_board(w)
+            elif kind == "registry":
+                self._render_registry(w)
+            elif kind == "mail":
+                self._render_mail(w)
+            elif kind == "read":
+                self._render_read(w)
+            elif kind in ("mailbox", "lane", "readbox", "readlane"):
+                self._render_scope(w, node)
+            elif kind == "letter":
+                self._render_letter_page(w, node)
+            elif kind == "logs":
+                self._render_logs(w)
+            elif kind == "logmonth":
+                self._render_logs(w, month=node.label)
+            elif kind == "doc":
+                self._render_doc(w, node)
+            elif kind == "folder":
+                self._render_folder(w, node)
+            else:
+                self._render_nodata(w)
 
         t.config(state="disabled")
         t.yview_moveto(frac if keep_scroll else 0.0)
         self._find_after_render()
         self._repaint_soon()
+
+    def _render_gone(self, w: Doc):
+        w.ins("这里已经不见了", "h2")
+        w.nl()
+        w.ins(f"数据目录里找不到：{self.current or '（空）'}", "para")
+        w.nl()
+        w.ins("可能被改名、删除或移动了。左侧列表已刷新，从左边另选一项即可。", "para")
+        w.nl()
+
+    def _render_doc(self, w: Doc, node):
+        rel = node.rel
+        if self.data_dir is None:
+            self._render_nodata(w)
+            return
+        try:
+            ok, text = data.load_doc(self.data_dir, rel)
+        except OSError as exc:
+            w.ins("读取失败", "h2")
+            w.nl()
+            w.ins(f"{rel}：{type(exc).__name__}: {exc}", "para")
+            w.nl()
+            return
+        if not ok:
+            w.ins(node.label, "h2")
+            w.nl()
+            w.ins(f"数据目录里还没有这个文件：{rel}", "para")
+            w.nl()
+            w.ins("在数据目录里新建它（Markdown 文本，UTF-8），保存后这里会自动刷新显示。", "para")
+            w.nl()
+            return
+        blocks = parse_blocks(strip_frontmatter(text))
+        if not blocks:
+            w.ins(node.label, "h2")
+            w.nl()
+            w.ins("（这个文件还是空的）", "para")
+            w.nl()
+            return
+        w.blocks(blocks)
+
+    def _render_folder(self, w: Doc, node):
+        """通用文件夹视图：这一层的子文件夹和文件列成可点的索引，.md 文件内容接在下面。"""
+        w.ins(node.label, "h2")
+        w.ins(f"    文件夹 · {len(node.children)} 项", "meta")
+        w.nl()
+        if not node.children:
+            w.ins("（这个文件夹是空的）", "para")
+            w.nl()
+            return
+        for ch in node.children:
+            lt = self.bind_nav(ch.rel)
+            if ch.is_dir:
+                w.ins("▸ ", "arrow", lt)
+                w.ins(ch.label + "/", "doclink", lt)
+                extra = f"    {len(ch.children)} 项" if ch.children else "    （空）"
+                w.ins(extra, "meta", lt)
+            else:
+                w.ins("· ", "meta", lt)
+                w.ins(ch.label, "doclink", lt)
+            w.nl()
+        docs = [c for c in node.children if not c.is_dir]
+        if not docs:
+            return
+        w.nl()
+        for ch in docs:
+            w.ins("─" * 64, "board_div")
+            w.nl()
+            w.ins(ch.label, "h3")
+            w.nl()
+            try:
+                ok, text = data.load_doc(self.data_dir, ch.rel)
+                blocks = parse_blocks(strip_frontmatter(text)) if ok else []
+            except OSError:
+                blocks = []
+            if blocks:
+                w.blocks(blocks)
+            else:
+                w.ins("（这个文件还是空的）", "para")
+            w.nl()
+
+    def _render_letter_page(self, w: Doc, node):
+        """单封信页面：整封展开，不折叠。"""
+        l = self._find_letter(node.rel)
+        if l is None:
+            self._render_doc(w, node)
+            return
+        direction = (l.sender or "?") + (" → " + l.receiver if l.receiver else "")
+        w.ins(direction + "    ", self._badge(l.sender))
+        w.inline(l.subject or "（无主题）", ("letter_subj_b",), bold="letter_subj_b")
+        w.nl()
+        w.ins(l.time + "    " + node.rel.replace("/", "\\"), "meta")
+        w.nl()
+        w.nl()
+        w.blocks(l.blocks)
+        w.nl()
+
+    def _scope_letters(self, node):
+        parts = node.rel.split("/")
+        top, box = parts[0], parts[1]
+        lane = parts[2] if len(parts) > 2 else ""
+        pool = self.data.pending if top == data.MAIL_DIR else self.data.read
+        letters = [l for l in pool if l.box == box and (not lane or l.lane == lane)]
+        return top, box, lane, letters
+
+    def _render_scope(self, w: Doc, node):
+        """某个收件人 / 某条对话线的信箱或已读（按实际目录筛）。"""
+        top, box, lane, letters = self._scope_letters(node)
+        archived = top == data.READ_DIR
+        disp, _idx = self._resolve_box(box)
+        w.ins("已读存档" if archived else "待读", "h2")
+        where = disp + ((" / " + lane) if lane else "")
+        w.ins(f"    {where} · {len(letters)} 封", "meta")
+        w.nl()
+        if not letters:
+            w.ins("（还没有已读的信）" if archived else "（没有待读的信）", "para")
+            w.nl()
+        elif lane:
+            for l in letters:
+                self._render_letter(w, l)
+        else:
+            lane_dirs = [c.name for c in node.children if c.is_dir]
+            lane_names = sorted(set(lane_dirs) | {l.lane for l in letters if l.lane})
+            for l in [x for x in letters if not x.lane]:
+                self._render_letter(w, l)
+            for ln in lane_names:
+                ls = [x for x in letters if x.lane == ln]
+                if not ls:
+                    continue
+                w.ins("    " + ln + f"  ·  {len(ls)} 封", "mail_lane")
+                w.nl()
+                for l in ls:
+                    self._render_letter(w, l)
+        if archived:
+            w.ins("已读存档保留原文件名、不删。", "meta")
+        else:
+            w.ins("读过的信按原收件人和对话线移到 已读\\ 存档，保留原文件名、不删。", "meta")
+        w.nl()
 
     def _render_nodata(self, w: Doc):
         w.ins("还没有选择数据目录", "h2")
@@ -3460,36 +3206,6 @@ class App:
         w.nl()
         w.ins("文件可能正在被写入。恢复后会自动重试，也可以点右上角「刷新」。", "para")
         w.nl()
-
-    def _render_doc(self, w: Doc, view: dict):
-        rel = view.get("file", "")
-        if self.data_dir is None:
-            self._render_nodata(w)
-            return
-        try:
-            ok, text = data.load_doc(self.data_dir, rel)
-        except OSError as exc:
-            w.ins("读取失败", "h2")
-            w.nl()
-            w.ins(f"{rel}：{type(exc).__name__}: {exc}", "para")
-            w.nl()
-            return
-        if not ok:
-            w.ins(view["title"], "h2")
-            w.nl()
-            w.ins(f"数据目录里还没有这个文件：{rel}", "para")
-            w.nl()
-            w.ins("在数据目录里新建它（Markdown 文本，UTF-8），保存后这里会自动刷新显示。", "para")
-            w.nl()
-            return
-        blocks = parse_blocks(strip_frontmatter(text))
-        if not blocks:
-            w.ins(view["title"], "h2")
-            w.nl()
-            w.ins("（这个文件还是空的）", "para")
-            w.nl()
-            return
-        w.blocks(blocks)
 
     def _render_board(self, w: Doc):
         d = self.data
@@ -3669,7 +3385,7 @@ class App:
         return
 
     def _render_mail(self, w: Doc):
-        """信箱栏目 = 待读：按 收件人（Agent）→ 对话线 分组。"""
+        """信箱页 = 待读：按 收件人（Agent）→ 对话线 分组。"""
         d = self.data
         letters = d.pending
         w.ins("待读", "h2")
@@ -3681,11 +3397,11 @@ class App:
             w.nl()
         else:
             self._render_mail_groups(w, groups)
-        w.ins("读过的信在左侧「已读」栏目（读完按原收件人和对话线移到 已读\\ 存档，保留原文件名、不删）。", "meta")
+        w.ins("读过的信在左侧「已读」文件夹里（读完按原收件人和对话线移到 已读\\ 存档，保留原文件名、不删）。", "meta")
         w.nl()
 
     def _render_read(self, w: Doc):
-        """已读栏目 = 读过的信存档，按收件人 → 对话线 分组，默认折叠，点信头展开看原文。"""
+        """已读页 = 读过的信存档，按收件人 → 对话线 分组，默认折叠，点信头展开看原文。"""
         d = self.data
         letters = d.read
         w.ins("已读存档", "h2")
@@ -3698,13 +3414,14 @@ class App:
         groups = self._mail_groups(letters, archived=True)
         self._render_mail_groups(w, groups)
 
-    def _render_logs(self, w: Doc):
+    def _render_logs(self, w: Doc, month: str = ""):
         d = self.data
-        if not d.logs:
-            w.ins("还没有日志。", "para")
+        months = [m for m in d.logs if not month or m.month == month]
+        if not months:
+            w.ins("还没有日志。" if not month else "（这个月还没有日志）", "para")
             w.nl()
             return
-        for mi, m in enumerate(d.logs):
+        for mi, m in enumerate(months):
             if mi:
                 w.nl()
             w.ins(m.heading or m.month, "h2")

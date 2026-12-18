@@ -127,9 +127,11 @@ def looks_like_public_area(src: Path) -> bool:
 
 
 def signature(src: Path | None, docs=()) -> tuple:
-    """数据目录的「指纹」：相关 markdown 的路径 + 修改时间 + 大小。
+    """数据目录的「指纹」：全部文件夹与 .md 文件的路径 + 修改时间 + 大小。
 
-    监听线程每轮比较指纹，变了就重读。docs 是左侧自定义文档栏目的文件名（数据目录根下）。
+    监听线程每轮比较指纹，变了就重读。v1.3.0 起侧栏是整棵目录树，任意子文件夹里的
+    文档/信件/新文件夹变化都要看得到，所以递归扫整个数据目录（忽略 . 开头的隐藏项）。
+    docs 参数保留兼容旧调用，已不需要（全目录都扫）。
     """
     if not src or not src.is_dir():
         return ()
@@ -142,27 +144,13 @@ def signature(src: Path | None, docs=()) -> tuple:
         except OSError:
             pass
 
-    for name in (BOARD_FILE, REGISTRY_FILE):
-        p = src / name
-        if p.is_file():
-            add(p)
-    for name in docs or ():
-        p = src / name
-        if p.is_file():
-            add(p)
-
-    def walk_md(d: Path) -> None:
-        if not d.is_dir():
-            return
-        for cur, dirs, files in os.walk(d):
-            dirs[:] = sorted(x for x in dirs if not x.startswith("."))
-            for name in sorted(files):
-                if name.lower().endswith(".md"):
-                    add(Path(cur) / name)
-
-    # 日志（平铺）、已读与信箱（按 Agent / 对话线 分层，兼容旧平铺）都收进来
-    for sub in (LOG_DIR, READ_DIR, MAIL_DIR):
-        walk_md(src / sub)
+    for cur, dirs, files in os.walk(src):
+        dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+        for name in dirs:
+            add(Path(cur) / name)
+        for name in sorted(files):
+            if name.lower().endswith(".md"):
+                add(Path(cur) / name)
 
     return tuple(items)
 

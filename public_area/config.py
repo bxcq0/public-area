@@ -5,14 +5,17 @@
     data_dir      数据目录（绝对路径）
     theme         auto / light / dark
     accent        自定义主题色（#rrggbb；空 = 默认橙色）
-    graph_enabled 是否在左侧显示「关系图谱」栏目（默认关）
-    layouts       左侧栏目布局，按数据目录分开：{ "<目录路径>": [ {kind,title[,file]}, ... ] }
-    hidden_views  手动移除的栏目（按数据目录分开）：{ "<目录路径>": ["mail", "doc:协议.md", ...] }
+    graph_enabled 是否在左侧显示「关系图谱」入口（默认关）
+    tree_expanded 左侧目录树里展开着的文件夹，按数据目录分开：
+                  { "<目录路径>": ["信箱", "信箱/WorkBuddy", ...] }
     agents        默认协作者（agent）名单与配色：[ {name, aliases, color}, ... ]
     agents_by_dir 按数据目录分开的 agent 名单与配色：
                   { "<目录路径>": [ {name, aliases, color}, ... ] }（没有就用默认 agents）
     graph_pos     关系图谱里手动拖过的节点位置，按数据目录分开：
                   { "<目录路径>": { "<对话线 key>": [x, y] } }（0..1 归一化坐标）
+
+v1.3.0 去掉了 layouts / hidden_views（侧栏改成真实目录树，不再有「栏目」布局）；
+旧配置里残留的这两个字段读取时忽略，下次保存配置会被清掉。
 """
 from __future__ import annotations
 
@@ -39,12 +42,25 @@ def _defaults() -> dict:
         "theme": "auto",
         "accent": "",
         "graph_enabled": False,
-        "layouts": {},
-        "hidden_views": {},
+        "tree_expanded": {},
         "agents": _agents.normalize_agents(None),
         "agents_by_dir": {},
         "graph_pos": {},
     }
+
+
+def _clean_expanded(raw) -> dict:
+    out: dict = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, list):
+                keys: list[str] = []
+                for x in v:
+                    if isinstance(x, str) and x and x not in keys:
+                        keys.append(x)
+                if keys:
+                    out[k] = keys
+    return out
 
 
 def load_config() -> dict:
@@ -61,16 +77,8 @@ def load_config() -> dict:
                 cfg["accent"] = _theme.normalize_accent(raw["accent"])
             if isinstance(raw.get("graph_enabled"), bool):
                 cfg["graph_enabled"] = raw["graph_enabled"]
-            if isinstance(raw.get("layouts"), dict):
-                cfg["layouts"] = raw["layouts"]
-            if isinstance(raw.get("hidden_views"), dict):
-                hv = {}
-                for k, v in raw["hidden_views"].items():
-                    if isinstance(k, str) and isinstance(v, list):
-                        keys = [x for x in v if isinstance(x, str) and x]
-                        if keys:
-                            hv[k] = keys
-                cfg["hidden_views"] = hv
+            if isinstance(raw.get("tree_expanded"), dict):
+                cfg["tree_expanded"] = _clean_expanded(raw["tree_expanded"])
             if isinstance(raw.get("agents"), list):
                 cfg["agents"] = _agents.normalize_agents(raw["agents"])
             if isinstance(raw.get("agents_by_dir"), dict):
@@ -90,7 +98,6 @@ def save_config(cfg: dict) -> None:
     p = config_path()
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        layouts = cfg.get("layouts")
         graph_pos = cfg.get("graph_pos")
         ab_raw = cfg.get("agents_by_dir")
         ab: dict = {}
@@ -98,21 +105,12 @@ def save_config(cfg: dict) -> None:
             for k, v in ab_raw.items():
                 if isinstance(k, str) and isinstance(v, list) and v:
                     ab[k] = _agents.normalize_agents(v)
-        hv_raw = cfg.get("hidden_views")
-        hv: dict = {}
-        if isinstance(hv_raw, dict):
-            for k, v in hv_raw.items():
-                if isinstance(k, str) and isinstance(v, list):
-                    keys = [x for x in v if isinstance(x, str) and x]
-                    if keys:
-                        hv[k] = keys
         out = {
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
             "accent": _theme.normalize_accent(cfg.get("accent")),
             "graph_enabled": bool(cfg.get("graph_enabled", False)),
-            "layouts": layouts if isinstance(layouts, dict) else {},
-            "hidden_views": hv,
+            "tree_expanded": _clean_expanded(cfg.get("tree_expanded")),
             "agents": _agents.normalize_agents(cfg.get("agents")),
             "agents_by_dir": ab,
             "graph_pos": graph_pos if isinstance(graph_pos, dict) else {},

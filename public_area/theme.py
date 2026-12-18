@@ -125,7 +125,7 @@ def with_accent(pal: dict, accent, mode: str) -> dict:
     """把自定义主题色套到当前主题的色板上，派生浅底/选中色/按钮文字色。
 
     mode 是解析后的 "light" / "dark"：浅色下太浅的颜色自动压深，深色下太暗的自动提亮，
-    保证选中栏目、链接、主按钮文字都看得清。
+    保证选中项、链接、主按钮文字都看得清。
     """
     c = normalize_accent(accent)
     out = dict(pal)

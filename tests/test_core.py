@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from public_area import agents, config, data, graph, layout, markdown, scaffold, theme  # noqa: E402
+from public_area import agents, config, data, graph, layout, markdown, scaffold, theme, tree  # noqa: E402
 
 
 class MarkdownTests(unittest.TestCase):
@@ -312,170 +312,117 @@ class ScaffoldTests(unittest.TestCase):
         self.assertEqual((db.topics, db.pending), ([], []))
 
 
-class LayoutTests(unittest.TestCase):
-    def test_default_views(self):
-        vs = layout.default_views()
-        self.assertEqual(
-            [layout.view_key(v) for v in vs],
-            ["board", "registry", "doc:协议.md", "mail", "read", "logs", "graph"],
-        )
-        self.assertEqual(
-            [v["title"] for v in vs],
-            ["公告板", "登记表", "协议", "信箱", "已读", "日志", "关系图谱"],
-        )
-        self.assertEqual(vs[2]["file"], "协议.md")
-        self.assertEqual(vs[4]["kind"], "read")
+class TreeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.src = self.root / "公共区"
+        s = self.src
+        (s / "日志").mkdir(parents=True)
+        (s / "信箱" / "WorkBuddy" / "毕设线").mkdir(parents=True)
+        (s / "已读" / "DeepSeek Harness" / "每日委托").mkdir(parents=True)
+        (s / "备忘" / "子目录").mkdir(parents=True)
+        for rel, text in (
+            ("公告板.md", "# 公告板\n"),
+            ("登记表.md", "# 登记表\n"),
+            ("协议.md", "# 协议\n"),
+            ("备忘.md", "# 单个备忘\n"),
+            ("备忘/10-十月.md", "# 十月\n"),
+            ("备忘/2-二月.md", "# 二月\n"),
+            ("备忘/01-一月.md", "# 一月\n"),
+            ("备忘/子目录/明细.md", "# 明细\n"),
+            ("日志/2026-12.md", "- 12-18 10:00 Kai：记一笔\n"),
+            ("信箱/WorkBuddy/毕设线/2026-12-18-1000-来信.md", "---\nsubject: 来信\n---\n正文\n"),
+            ("已读/2026-12-17-0900-旧平铺.md", "---\nsubject: 旧\n---\n正文\n"),
+            ("已读/DeepSeek Harness/每日委托/2026-12-17-1010-归档.md", "---\nsubject: 归档\n---\n正文\n"),
+        ):
+            p = s / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+        # 非 .md 与隐藏目录不进树
+        (s / "信箱" / "Thumbs.db").write_bytes(b"x")
+        (s / ".git").mkdir()
+        (s / ".git" / "x.md").write_text("x", encoding="utf-8")
 
-    def test_move_view_boundaries(self):
-        vs = layout.default_views()
-        keys = lambda views: [layout.view_key(v) for v in views]
-        base = keys(vs)
-        # 把第 0 项拖到第 2 项之前（插入位置 2）→ 0 排到 1 后面
-        self.assertEqual(keys(layout.move_view(vs, 0, 2)), ["registry", "board", "doc:协议.md", "mail", "read", "logs", "graph"])
-        # 拖到最前 / 最后
-        self.assertEqual(keys(layout.move_view(vs, 3, 0)), ["mail", "board", "registry", "doc:协议.md", "read", "logs", "graph"])
-        self.assertEqual(keys(layout.move_view(vs, 0, 7)), ["registry", "doc:协议.md", "mail", "read", "logs", "graph", "board"])
-        # 拖回原处（紧挨自己前后）不改顺序
-        self.assertEqual(keys(layout.move_view(vs, 1, 1)), base)
-        self.assertEqual(keys(layout.move_view(vs, 1, 2)), base)
-        # 越界不炸；不改原列表
-        self.assertEqual(keys(layout.move_view(vs, 9, 0)), base)
-        self.assertEqual(keys(layout.move_view(vs, 7, 99)), base)
-        self.assertEqual(keys(layout.move_view(vs, 0, 99)), ["registry", "doc:协议.md", "mail", "read", "logs", "graph", "board"])
-        self.assertEqual(keys(vs), base)
+    def tearDown(self):
+        self.tmp.cleanup()
 
-    def test_normalize_keeps_order_rename_doc_and_fills_missing(self):
-        raw = [
-            {"kind": "doc", "title": "协议", "file": "协议.md"},
-            {"kind": "mail", "title": "收件箱"},
-            {"kind": "doc", "title": "重复", "file": "协议.md"},
-            {"kind": "doc", "title": "越界", "file": "../x.md"},
-            {"kind": "doc", "title": "非md", "file": "a.txt"},
-            {"kind": "board", "title": "  "},
-            {"kind": "nope"},
-            "bad",
-        ]
-        vs = layout.normalize_views(raw)
-        self.assertEqual(
-            [(v["kind"], v["title"]) for v in vs],
-            [
-                ("registry", "登记表"),
-                ("doc", "协议"),
-                ("mail", "收件箱"),
-                ("board", "公告板"),
-                ("read", "已读"),
-                ("logs", "日志"),
-                ("graph", "关系图谱"),
-            ],
-        )
-        self.assertEqual(vs[1]["file"], "协议.md")
-        self.assertEqual(layout.view_key(vs[1]), "doc:协议.md")
-        # 没写协议文档时自动补一个默认协议栏目；重复的只留一个
-        vs2 = layout.normalize_views([{"kind": "mail", "title": "信"}, {"kind": "doc", "title": "协议副本", "file": "协议.md"}])
-        self.assertEqual([v["kind"] for v in vs2].count("doc"), 1)
-        self.assertEqual(next(v for v in vs2 if v["kind"] == "mail")["title"], "信")
+    def test_build_tree_kinds_and_root_order(self):
+        nodes = tree.build_tree(self.src)
+        rels = [n.rel for n in nodes]
+        # 根：约定项固定顺序在前，其余文件夹在前、文件在后
+        self.assertEqual(rels, ["公告板.md", "登记表.md", "协议.md", "信箱", "已读", "日志", "备忘", "备忘.md"])
+        by = {n.rel: n for n in tree.flatten(nodes)}
+        self.assertEqual(by["公告板.md"].kind, "board")
+        self.assertEqual(by["登记表.md"].kind, "registry")
+        self.assertEqual(by["协议.md"].kind, "doc")
+        self.assertEqual(by["备忘.md"].kind, "doc")
+        self.assertEqual(by["信箱"].kind, "mail")
+        self.assertEqual(by["信箱/WorkBuddy"].kind, "mailbox")
+        self.assertEqual(by["信箱/WorkBuddy/毕设线"].kind, "lane")
+        self.assertEqual(by["信箱/WorkBuddy/毕设线/2026-12-18-1000-来信.md"].kind, "letter")
+        self.assertEqual(by["已读"].kind, "read")
+        self.assertEqual(by["已读/DeepSeek Harness"].kind, "readbox")
+        self.assertEqual(by["已读/DeepSeek Harness/每日委托"].kind, "readlane")
+        self.assertEqual(by["已读/2026-12-17-0900-旧平铺.md"].kind, "letter")
+        self.assertEqual(by["日志"].kind, "logs")
+        self.assertEqual(by["日志/2026-12.md"].kind, "logmonth")
+        self.assertEqual(by["备忘"].kind, "folder")
+        self.assertEqual(by["备忘/2-二月.md"].kind, "doc")
+        self.assertEqual(by["备忘/子目录"].kind, "folder")
+        self.assertEqual(by["备忘/子目录/明细.md"].kind, "doc")
+        # 非 md / 隐藏目录不进树
+        self.assertNotIn("信箱/Thumbs.db", by)
+        self.assertFalse(any(r.startswith(".git") for r in by))
+        # label 去掉 .md；文件夹保留原名
+        self.assertEqual(by["公告板.md"].label, "公告板")
+        self.assertEqual(by["信箱"].label, "信箱")
 
-    def test_normalize_migrates_old_layout_with_protocol_read(self):
-        # 旧版存下来的四栏布局：补上默认「协议」「已读」，图谱仍按默认顺序放在内置项后
-        old = [
-            {"kind": "board", "title": "公告板"},
-            {"kind": "registry", "title": "登记表"},
-            {"kind": "mail", "title": "信箱"},
-            {"kind": "logs", "title": "日志"},
-        ]
-        vs = layout.normalize_views(old)
-        self.assertEqual(
-            [layout.view_key(v) for v in vs],
-            ["board", "registry", "doc:协议.md", "mail", "read", "logs", "graph"],
-        )
+    def test_nested_order_dirs_first_natural_sort(self):
+        nodes = tree.build_tree(self.src)
+        memo = tree.find_node(nodes, "备忘")
+        self.assertEqual([c.name for c in memo.children], ["子目录", "01-一月.md", "2-二月.md", "10-十月.md"])
+        # 自然排序：数字按数值比
+        keys = [tree.natural_key(x) for x in ("10-a", "2-b", "01-c", "Z", "a")]
+        self.assertEqual(sorted(("10-a", "2-b", "01-c", "Z", "a"), key=tree.natural_key), ["01-c", "2-b", "10-a", "a", "Z"])
 
-    def test_normalize_garbage_gives_defaults(self):
-        expected = ["board", "registry", "doc", "mail", "read", "logs", "graph"]
-        for bad in (None, "x", 123, [], [1, 2], [{"kind": "doc", "file": "a\\b.md"}]):
-            vs = layout.normalize_views(bad)
-            self.assertEqual([v["kind"] for v in vs], expected)
+    def test_find_ancestors_flatten(self):
+        nodes = tree.build_tree(self.src)
+        n = tree.find_node(nodes, "信箱/WorkBuddy/毕设线/2026-12-18-1000-来信.md")
+        self.assertIsNotNone(n)
+        self.assertEqual(tree.ancestors(n.rel), ["信箱", "信箱/WorkBuddy", "信箱/WorkBuddy/毕设线"])
+        self.assertEqual(tree.ancestors("日志/2026-12.md"), ["日志"])
+        self.assertEqual(tree.ancestors("备忘.md"), [])
+        self.assertIsNone(tree.find_node(nodes, "不存在.md"))
+        self.assertEqual(tree.build_tree(self.root / "没有"), [])
 
-    def test_layout_per_dir_and_persist(self):
-        tmp = tempfile.TemporaryDirectory()
-        old = os.environ.get("APPDATA")
-        os.environ["APPDATA"] = tmp.name
-        try:
-            cfg = config.load_config()
-            self.assertEqual(cfg["layouts"], {})
-            a, b = Path(tmp.name) / "a", Path(tmp.name) / "b"
-            views_a = layout.default_views()
-            views_a[0]["title"] = "总览"
-            views_a.append({"kind": "doc", "title": "备忘", "file": "备忘.md"})
-            views_a[1], views_a[2] = views_a[2], views_a[1]
-            layout.set_layout(cfg, a, views_a)
-            config.save_config(cfg)
-
-            cfg2 = config.load_config()
-            got_a = layout.get_layout(cfg2, a)
-            self.assertEqual(
-                [v["title"] for v in got_a],
-                ["总览", "协议", "登记表", "信箱", "已读", "日志", "关系图谱", "备忘"],
-            )
-            self.assertEqual(got_a[-1]["file"], "备忘.md")
-            # 另一个目录不受影响，仍是默认
-            self.assertEqual(
-                [layout.view_key(v) for v in layout.get_layout(cfg2, b)],
-                ["board", "registry", "doc:协议.md", "mail", "read", "logs", "graph"],
-            )
-            # 重新保存（如只改主题）不会丢布局
-            cfg2["theme"] = "dark"
-            config.save_config(cfg2)
-            self.assertEqual(layout.get_layout(config.load_config(), a)[0]["title"], "总览")
-        finally:
-            if old is None:
-                os.environ.pop("APPDATA", None)
-            else:
-                os.environ["APPDATA"] = old
-            tmp.cleanup()
-
-    def test_hidden_views_remove_restore_and_persist(self):
+    def test_expanded_per_dir_persist(self):
         tmp = tempfile.TemporaryDirectory()
         old = os.environ.get("APPDATA")
         os.environ["APPDATA"] = tmp.name
         try:
             a, b = Path(tmp.name) / "a", Path(tmp.name) / "b"
             cfg = config.load_config()
-            self.assertEqual(cfg["hidden_views"], {})
-            layout.hide_view(cfg, a, "mail")
-            layout.hide_view(cfg, a, "doc:协议.md")
-            layout.hide_view(cfg, a, "mail")  # 重复移除不重复记
+            self.assertEqual(cfg["tree_expanded"], {})
+            self.assertEqual(layout.get_expanded(cfg, a), set())
+            layout.set_expanded(cfg, a, {"信箱", "信箱/WorkBuddy", "信箱", ""})
             config.save_config(cfg)
             cfg2 = config.load_config()
-            keys_a = [layout.view_key(v) for v in layout.get_layout(cfg2, a)]
-            self.assertNotIn("mail", keys_a)
-            self.assertNotIn("doc:协议.md", keys_a)
-            self.assertIn("board", keys_a)
-            self.assertEqual(cfg2["hidden_views"][layout.dir_key(a)].count("mail"), 1)
-            # 另一个目录不受影响
-            keys_b = [layout.view_key(v) for v in layout.get_layout(cfg2, b)]
-            self.assertIn("mail", keys_b)
-            self.assertIn("doc:协议.md", keys_b)
-            # 加回栏目：取消移除标记
-            layout.unhide_view(cfg2, a, "mail")
-            keys_a2 = [layout.view_key(v) for v in layout.get_layout(cfg2, a)]
-            self.assertIn("mail", keys_a2)
-            self.assertNotIn("doc:协议.md", keys_a2)
-            # 恢复默认布局：清掉该目录布局与移除记录
-            vs = layout.reset_layout(cfg2, a)
-            self.assertEqual(
-                [layout.view_key(v) for v in vs],
-                [layout.view_key(v) for v in layout.default_views()],
-            )
+            self.assertEqual(layout.get_expanded(cfg2, a), {"信箱", "信箱/WorkBuddy"})
+            self.assertEqual(layout.get_expanded(cfg2, b), set())
+            self.assertEqual(cfg2["tree_expanded"][layout.dir_key(a)], ["信箱", "信箱/WorkBuddy"])
+            # 清空 → 去掉该目录记录
+            layout.set_expanded(cfg2, a, set())
             config.save_config(cfg2)
             cfg3 = config.load_config()
-            self.assertEqual(
-                [layout.view_key(v) for v in layout.get_layout(cfg3, a)],
-                [layout.view_key(v) for v in layout.default_views()],
-            )
-            self.assertNotIn(layout.dir_key(a), cfg3.get("hidden_views", {}))
-            # filter_hidden 对 None 目录安全
-            self.assertEqual(layout.get_hidden(cfg3, None), set())
-            self.assertEqual(len(layout.filter_hidden(cfg3, None, layout.default_views())), len(layout.default_views()))
+            self.assertEqual(layout.get_expanded(cfg3, a), set())
+            self.assertNotIn(layout.dir_key(a), cfg3["tree_expanded"])
+            # 坏数据清洗
+            raw = {"tree_expanded": {"x": ["ok", 3, "", "ok"], "y": "bad"}}
+            cfg4 = config.load_config()
+            cfg4.update(raw)
+            self.assertEqual(config._clean_expanded(cfg4["tree_expanded"]), {"x": ["ok"]})
+            self.assertEqual(layout.get_expanded(cfg4, None), set())
         finally:
             if old is None:
                 os.environ.pop("APPDATA", None)
@@ -499,16 +446,20 @@ class LayoutTests(unittest.TestCase):
             root = Path(td)
             scaffold.create_area(root / "资料")
             area = root / "资料"
-            s1 = data.signature(area, ["备忘.md"])
-            s2 = data.signature(area, [])  # 没把 备忘.md 当栏目时不关心它
-            self.assertEqual(s1, s2)
+            s1 = data.signature(area)
             p = area / "备忘.md"
             p.write_text("# 备忘\n\n第一条\n", encoding="utf-8")
-            s3 = data.signature(area, ["备忘.md"])
+            s3 = data.signature(area)
             self.assertNotEqual(s1, s3)
             ok, txt = data.load_doc(area, "备忘.md")
             self.assertTrue(ok and "第一条" in txt)
             self.assertEqual(data.load_doc(area, "不存在.md"), (False, ""))
+            # 子文件夹里新增 .md 也会改变指纹（目录树里能看见）
+            (area / "备忘").mkdir()
+            (area / "备忘" / "2026-12.md").write_text("# 12 月\n", encoding="utf-8")
+            self.assertNotEqual(s3, data.signature(area))
+            # 传 docs 参数兼容旧调用
+            self.assertEqual(data.signature(area, ["备忘.md"]), data.signature(area))
 
     def test_agents_per_dir_and_persist(self):
         tmp = tempfile.TemporaryDirectory()
@@ -617,9 +568,9 @@ class ThemeConfigTests(unittest.TestCase):
             os.environ["APPDATA"] = td
             try:
                 cfg = config.load_config()
-                for k in ("data_dir", "theme", "accent", "graph_enabled", "hidden_views", "agents", "agents_by_dir"):
+                for k in ("data_dir", "theme", "accent", "graph_enabled", "tree_expanded", "agents", "agents_by_dir"):
                     self.assertIn(k, cfg)
-                self.assertEqual(cfg["hidden_views"], {})
+                self.assertEqual(cfg["tree_expanded"], {})
                 self.assertEqual(cfg["accent"], "")
                 self.assertIs(cfg["graph_enabled"], False)
                 self.assertGreaterEqual(len(cfg["agents"]), 2)
