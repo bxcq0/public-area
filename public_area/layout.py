@@ -51,11 +51,8 @@ def set_expanded(cfg: dict, data_dir, expanded) -> dict:
         return cfg
     te = _expanded_map(cfg, create=True)
     k = _dir_key(data_dir)
-    keys: list[str] = []
-    if expanded:
-        for x in expanded:
-            if isinstance(x, str) and x and x not in keys:
-                keys.append(x)
+    # 排序后再存：集合的遍历顺序每次进程都不同，存出来的配置会忽前忽后、测试也会偶发失败
+    keys = sorted({x for x in (expanded or ()) if isinstance(x, str) and x})
     if keys:
         te[k] = keys
     else:

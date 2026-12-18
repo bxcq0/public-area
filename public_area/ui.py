@@ -55,87 +55,28 @@ def find_matches(text: str, needle: str) -> list[tuple[int, int]]:
 # 小部件
 # --------------------------------------------------------------------------
 
-class TreeItem(tk.Frame):
-    """侧栏目录树的一行：文件夹（点箭头展开/收起，点名字看聚合视图）或文件（点名字看内容）。"""
+class NavRow:
+    """侧栏目录树的一行：文件夹（点箭头展开/收起，点名字看聚合视图）或文件（点名字看内容）。
 
-    def __init__(self, master, node, depth: int, expanded: bool, fonts: dict, S):
-        super().__init__(master, cursor="hand2")
+    v1.3.1 起不是独立控件，而是画在侧栏 Canvas 上的几个图形项：展开 已读 这类
+    几十封信的文件夹时整栏重画只要十几毫秒，不再逐行建控件卡顿、闪白。
+    """
+
+    __slots__ = ("rel", "node", "depth", "expanded", "active", "hover", "count", "y0", "y1", "arrow_x0", "arrow_x1", "items")
+
+    def __init__(self, node, depth: int, expanded: bool):
         self.rel = node.rel
         self.node = node
+        self.depth = depth
+        self.expanded = expanded
         self.active = False
         self.hover = False
-        self._pal = None
-
-        self.ind = tk.Frame(self, width=3)
-        self.ind.pack(side="left", fill="y")
-        pad = S(4) + depth * S(13)
-        arrow = ("▾" if expanded else "▸") if node.is_dir else " "
-        self.arrow = tk.Label(self, text=arrow, font=fonts["small"], width=2, anchor="center", pady=7)
-        self.arrow.pack(side="left", padx=(pad, 0))
-        label = node.label
-        if node.kind == "letter":
-            # 信的文件名是 日期-时间-主题：侧栏里只显示主题部分，深层的信也分得清
-            m = re.match(r"^\d{4}-\d{2}-\d{2}-\d{4}-(.+)$", label)
-            if m:
-                label = m.group(1)
-            maxlen = max(7, 16 - depth * 2)
-        else:
-            maxlen = max(8, 18 - depth * 2)
-        shown = label if len(label) <= maxlen else label[: maxlen - 1] + "…"
-        fnt = fonts["sub_bold"] if node.is_dir else fonts["sub"]
-        self.lbl = tk.Label(self, text=shown, font=fnt, anchor="w", padx=2, pady=7)
-        self.cnt = tk.Label(self, text="", font=fonts["small"], anchor="e", padx=6)
-        # 先 pack 右侧计数，再让标题占剩余宽度，免得太长的名字把计数挤没
-        self.cnt.pack(side="right")
-        self.lbl.pack(side="left", fill="x", expand=True)
-
-        for w in (self, self.lbl, self.cnt, self.ind, self.arrow):
-            w.bind("<Enter>", self._enter)
-            w.bind("<Leave>", self._leave)
-
-    def bind_tree(self, on_select, on_toggle, on_menu):
-        for w in (self, self.lbl, self.cnt, self.ind):
-            w.bind("<Button-1>", lambda e: on_select(self.rel))
-            w.bind("<Button-3>", lambda e: on_menu(self.rel, e))
-        if self.node.is_dir:
-            self.arrow.configure(cursor="hand2")
-            self.arrow.bind("<Button-1>", lambda e: on_toggle(self.rel))
-            self.arrow.bind("<Button-3>", lambda e: on_menu(self.rel, e))
-
-    def _enter(self, _e):
-        self.hover = True
-        self._paint()
-
-    def _leave(self, _e):
-        self.hover = False
-        self._paint()
-
-    def set_count(self, text: str):
-        self.cnt.config(text=text)
-
-    def style(self, pal: dict):
-        self._pal = pal
-        self._paint()
-
-    def set_active(self, active: bool):
-        self.active = active
-        self._paint()
-
-    def _paint(self):
-        pal = self._pal
-        if pal is None:
-            return
-        if self.active:
-            bg, fg, ind, cnt, arr = pal["accent_soft"], pal["accent"], pal["accent"], pal["accent"], pal["accent"]
-        elif self.hover:
-            bg, fg, ind, cnt, arr = pal["panel_hover"], pal["ink"], pal["sidebar"], pal["muted"], pal["ink2"]
-        else:
-            bg, fg, ind, cnt, arr = pal["sidebar"], pal["ink2"], pal["sidebar"], pal["muted"], pal["muted"]
-        self.config(bg=bg)
-        self.lbl.config(bg=bg, fg=fg)
-        self.cnt.config(bg=bg, fg=cnt)
-        self.ind.config(bg=ind)
-        self.arrow.config(bg=bg, fg=arr)
+        self.count = ""
+        self.y0 = 0
+        self.y1 = 0
+        self.arrow_x0 = 0
+        self.arrow_x1 = 0
+        self.items: dict = {}
 
 
 class FlatButton(tk.Label):
@@ -428,14 +369,18 @@ class App:
         self.nav_canvas.configure(yscrollcommand=self.nav_vbar.set)
         self.nav_vbar.pack(side="right", fill="y")
         self.nav_canvas.pack(side="left", fill="both", expand=True)
-        self.nav_frame = tk.Frame(self.nav_canvas)
-        self._nav_win = self.nav_canvas.create_window((0, 0), window=self.nav_frame, anchor="nw")
-        self.nav_frame.bind("<Configure>", self._on_nav_inner_configure)
         self.nav_canvas.bind("<Configure>", self._on_nav_canvas_configure)
-        self.nav_canvas.bind("<Button-3>", self._nav_bg_menu)
-        self.nav_frame.bind("<Button-3>", self._nav_bg_menu)
+        self.nav_canvas.bind("<Button-1>", self._nav_click)
+        self.nav_canvas.bind("<Button-3>", self._nav_ctx_menu)
+        self.nav_canvas.bind("<Motion>", self._nav_motion)
+        self.nav_canvas.bind("<Leave>", self._nav_leave)
         self._nav_bar_visible = True
-        self.navs: dict[str, TreeItem] = {}
+        self.navs: dict[str, NavRow] = {}
+        self._rows: list[NavRow] = []      # 当前显示的行（按上下顺序）
+        self._nrow_h_cache = 0
+        self._nav_total_h = 0
+        self._nav_width = 0
+        self._nav_hover = None
 
         self.bottom = tk.Frame(self.side)
         self.bottom.pack(side="bottom", fill="x", padx=self.S(18), pady=(self.S(8), self.S(16)))
@@ -630,9 +575,7 @@ class App:
         self.brand_eyebrow.configure(bg=pal["sidebar"], fg=pal["muted"])
         self.brand_title.configure(bg=pal["sidebar"], fg=pal["ink"])
         self.nav_canvas.configure(bg=pal["sidebar"])
-        self.nav_frame.configure(bg=pal["sidebar"])
-        for item in self.navs.values():
-            item.style(pal)
+        self._nav_draw_all()
 
         self.bottom.configure(bg=pal["sidebar"])
         self.status_dot.master.configure(bg=pal["sidebar"])
@@ -943,6 +886,141 @@ class App:
         prefix = rel + "/"
         return [l for l in self.data.read if l.key.startswith(prefix)] if self.data else []
 
+    # ---------------- 侧栏目录树（画在 Canvas 上，重画很快、不闪） ----------------
+
+    def _nav_row_h(self) -> int:
+        """一行的高度（观感与旧控件版一致：字高 + 上下留白 + 行间距）。"""
+        if not self._nrow_h_cache:
+            ls = max(
+                self.fonts["sub"].metrics("linespace"),
+                self.fonts["sub_bold"].metrics("linespace"),
+            )
+            self._nrow_h_cache = ls + 14 + 2 * self.S(1)
+        return self._nrow_h_cache
+
+    def _nav_colors(self, r: NavRow):
+        """(行底, 文字, 竖条, 计数, 箭头) 五色：选中 > 悬停 > 常态。"""
+        pal = self.pal
+        if r.active:
+            return pal["accent_soft"], pal["accent"], pal["accent"], pal["accent"], pal["accent"]
+        if r.hover:
+            return pal["panel_hover"], pal["ink"], pal["sidebar"], pal["muted"], pal["ink2"]
+        return pal["sidebar"], pal["ink2"], pal["sidebar"], pal["muted"], pal["muted"]
+
+    def _nav_row_text(self, r: NavRow, fnt, avail: int) -> str:
+        """行标题：信件去掉日期-时间前缀只显主题；太长截断加 …（先按字数，再按像素宽度收）。"""
+        label = r.node.label
+        if r.node.kind == "letter":
+            m = re.match(r"^\d{4}-\d{2}-\d{2}-\d{4}-(.+)$", label)
+            if m:
+                label = m.group(1)
+            maxlen = max(7, 16 - r.depth * 2)
+        else:
+            maxlen = max(8, 18 - r.depth * 2)
+        if len(label) > maxlen:
+            label = label[: maxlen - 1] + "…"
+        core = label[:-1] if label.endswith("…") else label
+        probe = core + ("…" if label.endswith("…") else "")
+        if avail > 0 and fnt.measure(probe) > avail:
+            lo, hi = 1, len(core)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if fnt.measure(core[:mid] + "…") <= avail:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            label = core[:lo] + "…"
+        return label
+
+    def _nav_draw_all(self):
+        """按 self._rows 重画整个侧栏（删掉旧的图形项再画新的，一次回调内完成）。"""
+        cv = self.nav_canvas
+        try:
+            cv.delete("row")
+        except tk.TclError:
+            return
+        rows = self._rows
+        if not rows:
+            self._nav_total_h = 0
+            self._update_nav_scroll()
+            return
+        W = cv.winfo_width()
+        if W <= 1:
+            W = max(120, cv.winfo_reqwidth())
+        RH = self._nav_row_h()
+        f_small = self.fonts["small"]
+        f_file = self.fonts["sub"]
+        f_dir = self.fonts["sub_bold"]
+        S = self.S
+        one = S(1)
+        arrow_w = max(int(f_small.measure("0")) * 2, S(14))
+        y = 0
+        for r in rows:
+            if r.rel == "@graph":  # 图谱入口与上面的树留一点空
+                y += S(5)
+            r.y0 = y
+            r.y1 = y + RH
+            r.items = {}
+            bg, fg, ind, cnt, arr = self._nav_colors(r)
+            cy = y + RH // 2
+            pad = S(4) + r.depth * S(13)
+            arrow = ("▾" if r.expanded else "▸") if r.node.is_dir else " "
+            it = {}
+            it["bg"] = cv.create_rectangle(0, y + one, W, y + RH - one, fill=bg, outline="", tags="row")
+            it["ind"] = cv.create_rectangle(0, y + one, S(3), y + RH - one, fill=ind, outline="", tags="row")
+            it["arrow"] = cv.create_text(pad, cy, text=arrow, anchor="w", font=f_small, fill=arr, tags="row")
+            fnt = f_dir if r.node.is_dir else f_file
+            cnt_w = int(f_small.measure(r.count)) if r.count else 0
+            avail = W - (pad + arrow_w + S(4)) - cnt_w - S(10)
+            it["lbl"] = cv.create_text(
+                pad + arrow_w, cy, text=self._nav_row_text(r, fnt, avail), anchor="w", font=fnt, fill=fg, tags="row"
+            )
+            it["cnt"] = cv.create_text(W - S(6), cy, text=r.count, anchor="e", font=f_small, fill=cnt, tags="row")
+            r.items = it
+            r.arrow_x0 = pad
+            r.arrow_x1 = pad + arrow_w + S(2)
+            y += RH
+        self._nav_total_h = y
+        try:
+            cv.configure(scrollregion=(0, 0, max(1, W), y))
+        except tk.TclError:
+            pass
+        self._update_nav_scroll()
+
+    def _nav_paint_row(self, r: NavRow):
+        """只改一行的颜色（悬停 / 选中切换用，不重画整栏）。"""
+        it = r.items
+        if not it:
+            return
+        bg, fg, ind, cnt, arr = self._nav_colors(r)
+        cv = self.nav_canvas
+        try:
+            cv.itemconfigure(it["bg"], fill=bg)
+            cv.itemconfigure(it["ind"], fill=ind)
+            cv.itemconfigure(it["arrow"], fill=arr)
+            cv.itemconfigure(it["lbl"], fill=fg)
+            cv.itemconfigure(it["cnt"], fill=cnt)
+        except (tk.TclError, KeyError):
+            pass
+
+    def _update_nav_scroll(self):
+        """按内容总高与可视高度决定滚动条显不显示，并更新滚动区域。"""
+        cv = self.nav_canvas
+        try:
+            total_h = max(1, self._nav_total_h)
+            view_h = max(1, cv.winfo_height())
+            need = self._nav_total_h > view_h
+            if need != getattr(self, "_nav_bar_visible", True):
+                self._nav_bar_visible = need
+                if need:
+                    self.nav_vbar.pack(side="right", fill="y", before=self.nav_canvas)
+                else:
+                    self.nav_vbar.pack_forget()
+            cv.configure(scrollregion=(0, 0, max(1, cv.winfo_width()), total_h if need else view_h))
+            self._nav_clamp_scroll()
+        except tk.TclError:
+            pass
+
     def _nav_scroll_cmd(self, *args):
         try:
             self.nav_canvas.yview(*args)
@@ -953,8 +1031,7 @@ class App:
     def _nav_clamp_scroll(self):
         cv = self.nav_canvas
         try:
-            bbox = cv.bbox("all")
-            content_h = (bbox[3] - bbox[1]) if bbox else 0
+            content_h = max(0, self._nav_total_h)
             view_h = max(1, cv.winfo_height())
             if content_h <= view_h:
                 cv.yview_moveto(0.0)
@@ -968,30 +1045,14 @@ class App:
         except tk.TclError:
             pass
 
-    def _on_nav_inner_configure(self, _e=None):
-        cv = self.nav_canvas
-        try:
-            req_h = max(1, self.nav_frame.winfo_reqheight())
-            view_h = max(1, cv.winfo_height())
-            need = req_h > view_h
-            if need != getattr(self, "_nav_bar_visible", True):
-                self._nav_bar_visible = need
-                if need:
-                    self.nav_vbar.pack(side="right", fill="y", before=self.nav_canvas)
-                else:
-                    self.nav_vbar.pack_forget()
-            cv.configure(
-                scrollregion=(0, 0, max(1, cv.winfo_width()), req_h if need else view_h)
-            )
-            self._nav_clamp_scroll()
-        except tk.TclError:
-            pass
-
     def _on_nav_canvas_configure(self, e=None):
         try:
-            w = e.width if e is not None else self.nav_canvas.winfo_width()
-            self.nav_canvas.itemconfigure(self._nav_win, width=w)
-            self._on_nav_inner_configure()
+            w = e.width if (e is not None and getattr(e, "width", 0) > 1) else self.nav_canvas.winfo_width()
+            if w > 1 and w != self._nav_width:
+                self._nav_width = w
+                self._nav_draw_all()
+            else:
+                self._update_nav_scroll()
         except tk.TclError:
             pass
 
@@ -1009,8 +1070,7 @@ class App:
     def _scroll_nav_wheel(self, e):
         try:
             cv = self.nav_canvas
-            bbox = cv.bbox("all")
-            content_h = (bbox[3] - bbox[1]) if bbox else 0
+            content_h = max(0, self._nav_total_h)
             view_h = max(1, cv.winfo_height())
             if content_h <= view_h:
                 return
@@ -1025,39 +1085,100 @@ class App:
         except tk.TclError:
             pass
 
+    def _nav_row_at(self, y):
+        """侧栏画布坐标 y → 所在行（行按 y 连续排，二分找；空隙返回 None）。"""
+        try:
+            y = self.nav_canvas.canvasy(y)
+        except tk.TclError:
+            return None
+        rows = self._rows
+        lo, hi = 0, len(rows) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            r = rows[mid]
+            if y < r.y0:
+                hi = mid - 1
+            elif y >= r.y1:
+                lo = mid + 1
+            else:
+                return r
+        return None
+
+    def _nav_click(self, e):
+        r = self._nav_row_at(e.y)
+        if r is None:
+            return
+        if r.node.is_dir and r.arrow_x0 <= e.x <= r.arrow_x1:
+            self._tree_toggle(r.rel)          # 点箭头：展开 / 收起
+        else:
+            self._tree_select(r.rel)          # 点名字（或文件）：看内容
+
+    def _nav_ctx_menu(self, e):
+        r = self._nav_row_at(e.y)
+        if r is None:
+            self._nav_bg_menu(e)
+        else:
+            self._tree_menu(r.rel, e)
+
+    def _nav_motion(self, e):
+        r = self._nav_row_at(e.y)
+        rel = r.rel if r is not None else None
+        if rel == self._nav_hover:
+            return
+        old = self.navs.get(self._nav_hover) if self._nav_hover else None
+        if old is not None and old.hover:
+            old.hover = False
+            self._nav_paint_row(old)
+        self._nav_hover = rel
+        if r is not None and not r.hover:
+            r.hover = True
+            self._nav_paint_row(r)
+        try:
+            self.nav_canvas.configure(cursor="hand2" if r is not None else "")
+        except tk.TclError:
+            pass
+
+    def _nav_leave(self, _e=None):
+        old = self.navs.get(self._nav_hover) if self._nav_hover else None
+        self._nav_hover = None
+        if old is not None and old.hover:
+            old.hover = False
+            self._nav_paint_row(old)
+        try:
+            self.nav_canvas.configure(cursor="")
+        except tk.TclError:
+            pass
+
     def _rebuild_nav(self):
-        """按当前目录树 + 展开状态重建左侧栏（保留滚动位置）。"""
+        """按当前目录树 + 展开状态重画左侧栏（保留滚动位置）。"""
         try:
             old_top = self.nav_canvas.yview()[0]
         except tk.TclError:
             old_top = 0.0
-        for ch in self.nav_frame.winfo_children():
-            ch.destroy()
-        self.navs = {}
+        rows: list[NavRow] = []
 
         def add(nodes, depth):
             for n in nodes:
                 expanded = n.is_dir and n.rel in self.expanded
-                item = TreeItem(self.nav_frame, n, depth, expanded, self.fonts, self.S)
-                item.pack(fill="x", pady=self.S(1))
-                item.bind_tree(self._tree_select, self._tree_toggle, self._tree_menu)
-                item.style(self.pal)
-                self.navs[n.rel] = item
+                r = NavRow(n, depth, expanded)
+                r.count = self._count_for(n)
+                rows.append(r)
                 if expanded and n.children:
                     add(n.children, depth + 1)
 
         add(self.tree, 0)
         if self.graph_enabled:
             g = tree.TreeNode(rel="@graph", name="关系图谱", is_dir=False, kind="graph")
-            item = TreeItem(self.nav_frame, g, 0, False, self.fonts, self.S)
-            item.pack(fill="x", pady=(self.S(6), self.S(1)))
-            item.bind_tree(self._tree_select, self._tree_toggle, self._tree_menu)
-            item.style(self.pal)
-            self.navs["@graph"] = item
-        self._update_nav_counts()
+            r = NavRow(g, 0, False)
+            r.count = self._count_for(g)
+            rows.append(r)
+        self._rows = rows
+        self.navs = {r.rel: r for r in rows}
+        self._nav_hover = None
+        for r in rows:
+            r.active = (not self.settings_open) and (r.rel == self.current)
+        self._nav_draw_all()
         try:
-            self.nav_frame.update_idletasks()
-            self._on_nav_canvas_configure()
             self.nav_canvas.yview_moveto(old_top)
             self._nav_clamp_scroll()
         except tk.TclError:
@@ -1262,38 +1383,52 @@ class App:
             title, sub = self._node_title_sub()
             self.title_lbl.config(text=title)
             self.sub_lbl.config(text=sub)
-        for k, item in self.navs.items():
-            item.set_active((not self.settings_open) and k == self.current)
+        for k, r in self.navs.items():
+            want = (not self.settings_open) and k == self.current
+            if r.active != want:
+                r.active = want
+                self._nav_paint_row(r)
         self._paint_settings_btn()
 
-    def _update_nav_counts(self):
-        """侧栏每行右侧的小计数（按节点类型给：节/项/待读/封/条/点）。"""
+    def _count_for(self, node) -> str:
+        """侧栏一行右侧的小计数（节 / 项 / 待读 / 封 / 条 / 点）。"""
         d = self.data
-        for rel, item in self.navs.items():
-            node = self._node_by_rel(rel)
-            text = ""
-            if rel == "@graph":
-                if d is not None:
-                    try:
-                        text = f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点"
-                    except Exception:
-                        text = ""
-            elif d is not None and node is not None:
-                k = node.kind
-                if k == "board":
-                    text = f"{len(d.sections)} 节"
-                elif k == "registry":
-                    text = f"{len(d.topics)} 项"
-                elif k in ("mail", "mailbox", "lane"):
-                    text = f"{len(self._pending_under(rel))} 待读"
-                elif k in ("read", "readbox", "readlane"):
-                    text = f"{len(self._read_under(rel))} 封"
-                elif k == "logs":
-                    text = f"{d.log_count} 条"
-                elif k == "logmonth":
-                    m = next((x for x in d.logs if x.month == node.label), None)
-                    text = f"{len(m.entries) if m else 0} 条"
-            item.set_count(text)
+        if d is None or node is None:
+            return ""
+        rel = node.rel
+        if rel == "@graph":
+            try:
+                return f"{len(graph_mod.build_graph(d, self.agents).nodes)} 点"
+            except Exception:
+                return ""
+        k = node.kind
+        if k == "board":
+            return f"{len(d.sections)} 节"
+        if k == "registry":
+            return f"{len(d.topics)} 项"
+        if k in ("mail", "mailbox", "lane"):
+            return f"{len(self._pending_under(rel))} 待读"
+        if k in ("read", "readbox", "readlane"):
+            return f"{len(self._read_under(rel))} 封"
+        if k == "logs":
+            return f"{d.log_count} 条"
+        if k == "logmonth":
+            m = next((x for x in d.logs if x.month == node.label), None)
+            return f"{len(m.entries) if m else 0} 条"
+        return ""
+
+    def _update_nav_counts(self):
+        """刷新侧栏每行的计数；有变化才整栏重画（重画很快）。"""
+        if not self.navs:
+            return
+        changed = False
+        for r in self.navs.values():
+            text = self._count_for(r.node)
+            if text != r.count:
+                r.count = text
+                changed = True
+        if changed:
+            self._nav_draw_all()
 
     # ---------------- 设置页 ----------------
 
@@ -1622,8 +1757,10 @@ class App:
         else:
             self.title_lbl.config(text="开始")
             self.sub_lbl.config(text="先选一个数据目录；第一次用可以先「用示例看看」")
-        for item in self.navs.values():
-            item.set_active(False)
+        for r in self.navs.values():
+            if r.active:
+                r.active = False
+                self._nav_paint_row(r)
         self._paint_settings_btn()
 
     def _hide_home(self):
