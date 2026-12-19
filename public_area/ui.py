@@ -22,7 +22,7 @@ from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simple
 
 from . import __version__
 from . import agents as agents_mod
-from . import config, data, graph as graph_mod, layout, scaffold, theme, tree
+from . import config, data, graph as graph_mod, icon as icon_mod, layout, scaffold, search as search_mod, theme, tree
 from .data import PublicData
 from .markdown import inline_tokens, parse_blocks, strip_frontmatter
 
@@ -202,11 +202,13 @@ class App:
         if self.theme_mode not in theme.THEME_MODES:
             self.theme_mode = "auto"
         self.accent = theme.normalize_accent(self.cfg.get("accent"))
+        self.zoom = config.normalize_zoom(self.cfg.get("font_zoom", 1.0))
         self.graph_enabled = bool(self.cfg.get("graph_enabled", False))
         self.pal = theme.palette(self.theme_mode, self.accent)
 
         self.dpi = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.fonts = self._make_fonts()
+        self._icon_img = icon_mod.apply(root)
 
         # 先确定数据目录，再读它自己的 agent 名单（不同数据目录互不串名单）
         arg_dir = getattr(args, "data_dir", None)
@@ -256,6 +258,20 @@ class App:
         self._find_hits: list[tuple[int, int]] = []
         self._find_idx = -1
 
+        # 全库搜索（Ctrl+Shift+F）
+        self._search_bar: tk.Frame | None = None
+        self._search_entry: tk.Entry | None = None
+        self._search_var: tk.StringVar | None = None
+        self._search_info: tk.Label | None = None
+        self._search_title: tk.Label | None = None
+        self._search_close: FlatButton | None = None
+        self._search_open = False
+        self._search_needle = ""
+        self._search_last: dict | None = None
+        self._search_prev: tuple[str, str] | None = None
+        self.search_n = 0
+        self._status_job = None
+
         # 关系图谱
         self.graph_frame: tk.Frame | None = None
         self.graph_canvas: tk.Canvas | None = None
@@ -304,31 +320,91 @@ class App:
         ui = next((f for f in ("Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC") if f in fams), None)
         mono = next((f for f in ("Cascadia Mono", "Cascadia Code", "Consolas", "Menlo", "Courier New") if f in fams), None)
 
-        def F(size, bold=False, family=None):
-            kw = {"family": family or ui or self.root.tk.call("font", "actual", "TkDefaultFont", "-family"), "size": size}
+        # key -> (基准字号, 加粗, 字体族 "mono" 或 "")
+        specs = {
+            "body": (10, False, ""),
+            "bold": (10, True, ""),
+            "small": (8, False, ""),
+            "small_bold": (8, True, ""),
+            "sub": (9, False, ""),
+            "sub_bold": (9, True, ""),
+            "h1": (18, True, ""),
+            "h2": (14, True, ""),
+            "h3": (13, True, ""),
+            "bold_h1": (18, True, ""),
+            "bold_h2": (14, True, ""),
+            "bold_h3": (13, True, ""),
+            "board_sec": (17, True, ""),
+            "nav": (10, True, ""),
+            "brand_mark": (16, True, ""),
+            "mono": (9, False, "mono"),
+            "mono_small": (8, False, "mono"),
+        }
+        self._font_specs = specs
+        fam_default = ui or self.root.tk.call("font", "actual", "TkDefaultFont", "-family")
+        out = {}
+        for k, (size, bold, fam) in specs.items():
+            kw = {"family": mono if (fam == "mono" and mono) else fam_default, "size": max(6, int(round(size * self.zoom)))}
             if bold:
                 kw["weight"] = "bold"
-            return tkfont.Font(self.root, **kw)
+            out[k] = tkfont.Font(self.root, **kw)
+        return out
 
-        return {
-            "body": F(10),
-            "bold": F(10, True),
-            "small": F(8),
-            "small_bold": F(8, True),
-            "sub": F(9),
-            "sub_bold": F(9, True),
-            "h1": F(18, True),
-            "h2": F(14, True),
-            "h3": F(13, True),
-            "bold_h1": F(18, True),
-            "bold_h2": F(14, True),
-            "bold_h3": F(13, True),
-            "board_sec": F(17, True),
-            "nav": F(10, True),
-            "brand_mark": F(16, True),
-            "mono": F(9, family=mono),
-            "mono_small": F(8, family=mono),
-        }
+    def _apply_font_sizes(self):
+        """按 self.zoom 重设各字体字号（控件和文本标签共用这些 Font 对象，会自动跟着变）。"""
+        for k, (size, _bold, _fam) in self._font_specs.items():
+            try:
+                self.fonts[k].configure(size=max(6, int(round(size * self.zoom))))
+            except tk.TclError:
+                pass
+
+    def set_zoom(self, delta: float = 0.0, absolute=None):
+        """统一缩放界面字号（0.8–1.5），记入配置；侧栏行高缓存清掉后按新字重重排。"""
+        new = self.zoom + delta if absolute is None else absolute
+        new = config.normalize_zoom(round(new, 2))
+        if abs(new - self.zoom) < 1e-6:
+            self._flash_status(f"字号 {int(round(self.zoom * 100))}%（已到边界）")
+            return
+        self.zoom = new
+        self._apply_font_sizes()
+        self.cfg["font_zoom"] = new
+        config.save_config(self.cfg)
+        self._nrow_h_cache = 0
+        try:
+            if self._rows:
+                self._nav_draw_all()
+        except tk.TclError:
+            pass
+        self._repaint_soon()
+        self._flash_status(f"字号 {int(round(self.zoom * 100))}%")
+
+    def _zoom_step(self, delta: float):
+        self.set_zoom(delta=delta)
+        return "break"
+
+    def _zoom_reset(self, _e=None):
+        self.set_zoom(absolute=1.0)
+        return "break"
+
+    def _flash_status(self, msg: str, ms: int = 1300):
+        """左下角状态文字临时显示一句话（字号 / 已复制），过一会儿恢复。"""
+        try:
+            self.status_lbl.config(text=msg)
+        except tk.TclError:
+            return
+        if self._status_job is not None:
+            try:
+                self.root.after_cancel(self._status_job)
+            except Exception:
+                pass
+        self._status_job = self.root.after(ms, self._restore_status)
+
+    def _restore_status(self):
+        self._status_job = None
+        try:
+            self.status_lbl.config(text="自动监听中 · 每 1.5 秒")
+        except tk.TclError:
+            pass
 
     # ---------------- 搭建界面 ----------------
 
@@ -405,6 +481,8 @@ class App:
         right.pack(side="right", anchor="n", pady=(self.S(4), 0))
         self.sync_lbl = tk.Label(right, text="", font=self.fonts["small"], anchor="e")
         self.sync_lbl.pack(side="left", padx=(0, self.S(12)))
+        self.btn_search = FlatButton(right, "搜索", self.open_search, self.fonts, padx=self.S(10), pady=self.S(4))
+        self.btn_search.pack(side="left", padx=(0, self.S(6)))
         self.btn_refresh = FlatButton(right, "刷新", self.manual_refresh, self.fonts, padx=self.S(12), pady=self.S(4))
         self.btn_refresh.pack(side="left")
 
@@ -449,6 +527,8 @@ class App:
         # 链接悬停手型（所有链接共用 "link" 标签；具体点击在 lnk* 标签上）
         self.text.tag_bind("link", "<Enter>", lambda e: self.text.config(cursor="hand2"))
         self.text.tag_bind("link", "<Leave>", lambda e: self.text.config(cursor="arrow"))
+        # 文本区右键：复制选中文字 / 复制本页 Markdown 原文 / 复制路径
+        self.text.bind("<Button-3>", self._text_ctx_menu)
 
         # 滚轮 / 快捷键
         self.root.bind_all("<MouseWheel>", self._on_wheel)
@@ -457,6 +537,14 @@ class App:
         self.root.bind("<Control-R>", lambda e: self.manual_refresh())
         self.root.bind("<Control-f>", lambda e: self.open_find())
         self.root.bind("<Control-F>", lambda e: self.open_find())
+        self.root.bind("<Control-Shift-F>", self.open_search)
+        self.root.bind("<Control-Shift-f>", self.open_search)
+        for _seq in ("<Control-equal>", "<Control-plus>", "<Control-KP_Add>"):
+            self.root.bind(_seq, lambda e: self._zoom_step(0.1))
+        for _seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.root.bind(_seq, lambda e: self._zoom_step(-0.1))
+        self.root.bind("<Control-0>", self._zoom_reset)
+        self.root.bind("<Control-KP_0>", self._zoom_reset)
 
     def _scroll_text(self, *args):
         self.text.yview(*args)
@@ -501,6 +589,11 @@ class App:
             pass
 
     def _on_wheel(self, e):
+        if getattr(e, "state", 0) & 0x0004:   # Ctrl + 滚轮：字号缩放
+            d = getattr(e, "delta", 0)
+            if d:
+                self._zoom_step(0.1 if d > 0 else -0.1)
+            return
         if self.settings_open:
             self._scroll_settings_wheel(e)
             return
@@ -591,6 +684,7 @@ class App:
         self.title_lbl.configure(bg=pal["bg"], fg=pal["ink"])
         self.sub_lbl.configure(bg=pal["bg"], fg=pal["muted"])
         self.btn_refresh.style(pal["panel"], pal["ink2"], pal["panel_hover"], pal["line"])
+        self.btn_search.style(pal["panel"], pal["ink2"], pal["panel_hover"], pal["line"])
 
         self.card.configure(bg=pal["panel"], highlightbackground=pal["line"], highlightcolor=pal["line"])
         self.text.configure(
@@ -626,6 +720,7 @@ class App:
         if self._home_mode is not None:
             self._build_home()
         self._style_find_bar()
+        self._style_search_bar()
         if self.graph_frame is not None:
             self.graph_frame.configure(bg=pal["panel"])
         if self.graph_canvas is not None:
@@ -729,6 +824,13 @@ class App:
         # 文档内查找高亮：全部命中用浅底，当前命中用强调色底
         T("find_all", background=pal["sel"], foreground=pal["ink"])
         T("find_cur", background=pal["accent"], foreground=pal["accent_fg"])
+        # 全库搜索结果页：摘要行 + 命中词高亮
+        T("search_snip", font=f["sub"], foreground=pal["ink2"], lmargin1=S(18), lmargin2=S(18), spacing1=S(1), spacing3=S(1))
+        T("search_hit", font=f["bold"], foreground=pal["ink"], background=pal["accent_soft"])
+        try:
+            self.text.tag_raise("search_hit")
+        except tk.TclError:
+            pass
 
     # ---------------- Agent 配色匹配 ----------------
 
@@ -1265,6 +1367,7 @@ class App:
             ("展开全部", self._expand_all),
             ("全部折叠", self._collapse_all),
             None,
+            ("复制数据目录路径", self._copy_data_dir_path),
             ("在资源管理器中打开", lambda: self._open_in_explorer("")),
             ("刷新", self.manual_refresh),
         ])
@@ -1281,17 +1384,94 @@ class App:
             self._popup_menu(e, [
                 ("新建文档…", lambda r=rel: self._begin_new_doc(r)),
                 None,
+                ("复制路径", lambda r=rel: self._copy_text(self._abs_of(r), "已复制路径")),
+                ("在资源管理器中打开", lambda r=rel: self._open_in_explorer(r)),
+                None,
                 ("展开全部", self._expand_all),
                 ("全部折叠", self._collapse_all),
                 None,
-                ("在资源管理器中打开", lambda r=rel: self._open_in_explorer(r)),
                 ("刷新", self.manual_refresh),
             ])
         else:
             self._popup_menu(e, [
+                ("复制 Markdown 原文", lambda r=rel: self._copy_raw(r)),
+                ("复制路径", lambda r=rel: self._copy_text(self._abs_of(r), "已复制路径")),
+                None,
                 ("在资源管理器中显示", lambda r=rel: self._open_in_explorer(r, select=True)),
                 ("刷新", self.manual_refresh),
             ])
+
+    # ---------------- 复制（只放剪贴板，不碰文件） ----------------
+
+    def _abs_of(self, rel: str) -> str:
+        if self.data_dir is None:
+            return ""
+        if not rel:
+            return str(self.data_dir)
+        return str(self.data_dir.joinpath(*rel.split("/")))
+
+    def _copy_text(self, s: str, what: str = "已复制"):
+        if not s:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(s)
+            self.root.update_idletasks()
+        except tk.TclError:
+            return
+        self._flash_status(what)
+
+    def _copy_data_dir_path(self):
+        if self.data_dir is not None:
+            self._copy_text(str(self.data_dir), "已复制数据目录路径")
+
+    def _copy_raw(self, rel: str):
+        """把某个 .md 的原始内容（含信头 / YAML 头，原样）复制到剪贴板。"""
+        if self.data_dir is None:
+            return
+        p = self.data_dir.joinpath(*rel.split("/"))
+        try:
+            s = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            messagebox.showerror("没复制到", f"读不了这个文件：\n{p}\n\n{type(exc).__name__}: {exc}", parent=self.root)
+            return
+        self._copy_text(s, "已复制 Markdown 原文")
+
+    def _current_file_rel(self):
+        """当前页面若对应单独一个 .md 文件就返回相对路径；聚合页 / 设置 / 搜索 / 图谱返回 None。"""
+        if self.settings_open or self._search_open or self._graph_active():
+            return None
+        node = self._node_by_rel(self.current)
+        if node is None or node.is_dir:
+            return None
+        if node.kind in ("board", "registry", "doc", "letter", "logmonth"):
+            return node.rel
+        return None
+
+    def _copy_selection(self):
+        try:
+            s = self.text.get("sel.first", "sel.last")
+        except tk.TclError:
+            return
+        self._copy_text(s, "已复制选中文字")
+
+    def _text_ctx_menu(self, e):
+        """文档区右键：复制选中文字 / 复制本页 Markdown 原文 / 复制路径 / 刷新。"""
+        items = []
+        try:
+            has_sel = bool(self.text.tag_ranges("sel"))
+        except tk.TclError:
+            has_sel = False
+        if has_sel:
+            items.append(("复制选中文字", self._copy_selection))
+            items.append(None)
+        rel = self._current_file_rel()
+        if rel is not None:
+            items.append(("复制本页 Markdown 原文", lambda r=rel: self._copy_raw(r)))
+            items.append(("复制路径", lambda r=rel: self._copy_text(self._abs_of(r), "已复制路径")))
+            items.append(None)
+        items.append(("刷新", self.manual_refresh))
+        self._popup_menu(e, items)
 
     def _begin_new_doc(self, parent_rel: str = ""):
         """在指定文件夹（空 = 数据目录根）下新建一个空 .md 文档。只建空骨架，不覆盖已有文件。"""
@@ -1338,6 +1518,12 @@ class App:
 
     def _node_title_sub(self) -> tuple[str, str]:
         """当前选中节点 → 顶部大标题 + 小副标题。"""
+        if self._search_open:
+            res = self._search_last or {}
+            sub = "全库搜索 · 文件名 + 正文"
+            if self._search_needle and res:
+                sub += f" · {res.get('file_count', 0)} 个文件 / {res.get('hit_count', 0)} 处"
+            return "搜索", sub
         rel = self.current
         if rel == "@graph":
             return VIEW_INFO["graph"]
@@ -1384,7 +1570,7 @@ class App:
             self.title_lbl.config(text=title)
             self.sub_lbl.config(text=sub)
         for k, r in self.navs.items():
-            want = (not self.settings_open) and k == self.current
+            want = (not self.settings_open) and (not self._search_open) and k == self.current
             if r.active != want:
                 r.active = want
                 self._nav_paint_row(r)
@@ -1442,6 +1628,10 @@ class App:
         if self.settings_open:
             return
         self.settings_open = True
+        if self._search_open:
+            self._search_open = False
+            self._search_prev = None
+        self._hide_search_visual()
         self._hide_find_visual()
         if self.settings_frame is None:
             self.settings_frame = tk.Frame(self.holder, highlightthickness=1, bd=0)
@@ -1615,6 +1805,11 @@ class App:
                 b.style(pal["panel"], pal["ink2"], pal["panel_hover"], pal["line"])
             b.pack(side="left", padx=(S(8), 0))
         tk.Label(wrap, text="主题「自动」= 跟随 Windows 应用深浅色。", font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w").pack(fill="x", pady=(S(6), 0))
+        tk.Label(
+            wrap,
+            text="字号：Ctrl + 放大、Ctrl - 缩小、Ctrl 0 还原（Ctrl + 滚轮也行）；改完会记住。",
+            font=f["small"], fg=pal["muted"], bg=pal["panel"], anchor="w", justify="left", wraplength=S(760),
+        ).pack(fill="x", pady=(S(6), 0))
 
         # ---- 主题色 ----
         row = section("主题色")
@@ -1732,6 +1927,10 @@ class App:
         ).pack(fill="x", pady=(S(12), 0))
 
     def _show_home(self, mode: str, missing: Path | None = None):
+        if self._search_open:
+            self._search_open = False
+            self._search_prev = None
+        self._hide_search_visual()
         if self._find_open:
             self.close_find()
         else:
@@ -1809,6 +2008,10 @@ class App:
     def show_view(self, key: str):
         if key not in self.navs:
             return
+        if self._search_open:
+            self._search_open = False
+            self._search_prev = None
+            self._hide_search_visual()
         if not self.settings_open and key == self.current:
             return
         self.current = key
@@ -2195,7 +2398,7 @@ class App:
     # ---------------- 关系图谱 ----------------
 
     def _graph_active(self) -> bool:
-        if getattr(self, "settings_open", False):
+        if getattr(self, "settings_open", False) or getattr(self, "_search_open", False):
             return False
         return bool(getattr(self, "graph_enabled", False) and getattr(self, "current", "") == "@graph")
 
@@ -2997,6 +3200,9 @@ class App:
     def open_find(self):
         if self.settings_open or self._graph_active() or self._home_mode is not None:
             return "break"
+        if self._search_open:
+            self._focus_search_entry()
+            return "break"
         if self.data_dir is None or not self.data_dir.is_dir():
             return "break"
         self._ensure_find_bar()
@@ -3079,6 +3285,286 @@ class App:
         except tk.TclError:
             pass
 
+    # ---------------- 全库搜索（Ctrl+Shift+F） ----------------
+
+    def _ensure_search_bar(self):
+        if self._search_bar is not None:
+            return
+        pal, f, S = self.pal, self.fonts, self.S
+        bar = tk.Frame(
+            self.card, bg=pal["panel_hover"],
+            highlightthickness=1, highlightbackground=pal["line"], highlightcolor=pal["line"],
+        )
+        title = tk.Label(bar, text="全库搜索", font=f["small"], bg=pal["panel_hover"], fg=pal["muted"])
+        title.pack(side="left", padx=(S(10), S(6)), pady=S(5))
+        self._search_var = tk.StringVar(value=self._search_needle)
+        ent = tk.Entry(
+            bar, textvariable=self._search_var, font=f["sub"], width=28,
+            bg=pal["panel"], fg=pal["ink"], insertbackground=pal["ink"],
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=pal["line"], highlightcolor=pal["accent"],
+            selectbackground=pal["sel"], selectforeground=pal["ink"],
+        )
+        ent.pack(side="left", ipady=S(3), padx=(0, S(6)))
+        info = tk.Label(bar, text="", font=f["small"], bg=pal["panel_hover"], fg=pal["muted"], anchor="w")
+        info.pack(side="left", padx=(0, S(4)))
+        cl = FlatButton(bar, "×", self._search_close_btn, self.fonts, padx=S(6), pady=S(2))
+        cl.pack(side="left", padx=(0, S(6)), pady=S(4))
+        ent.bind("<Return>", self._search_enter)
+        ent.bind("<Escape>", self._search_esc)
+        self._search_var.trace_add("write", self._on_search_var_changed)
+        self._search_bar = bar
+        self._search_title = title
+        self._search_entry = ent
+        self._search_info = info
+        self._search_close = cl
+        self._style_search_bar()
+
+    def _style_search_bar(self):
+        bar = self._search_bar
+        if bar is None:
+            return
+        pal = self.pal
+        try:
+            bar.configure(bg=pal["panel_hover"], highlightbackground=pal["line"], highlightcolor=pal["line"])
+            self._search_title.configure(bg=pal["panel_hover"], fg=pal["muted"])
+            self._search_info.configure(bg=pal["panel_hover"], fg=pal["muted"])
+            self._search_entry.configure(
+                bg=pal["panel"], fg=pal["ink"], insertbackground=pal["ink"],
+                selectbackground=pal["sel"], selectforeground=pal["ink"],
+                highlightbackground=pal["line"], highlightcolor=pal["accent"],
+            )
+            self._search_close.style(pal["panel_hover"], pal["ink2"], pal["panel"], pal["line"])
+        except tk.TclError:
+            pass
+
+    def _position_search_bar(self):
+        if self._search_bar is None:
+            return
+        try:
+            self._search_bar.place(relx=1.0, x=-self.S(18), y=self.S(10), anchor="ne")
+            self._search_bar.lift()
+        except tk.TclError:
+            pass
+
+    def _hide_search_visual(self):
+        if self._search_bar is not None:
+            try:
+                self._search_bar.place_forget()
+            except tk.TclError:
+                pass
+
+    def _set_search_info(self, text: str):
+        if self._search_info is not None:
+            try:
+                self._search_info.config(text=text)
+            except tk.TclError:
+                pass
+
+    def _focus_search_entry(self):
+        try:
+            self._search_entry.focus_set()
+            self._search_entry.select_range(0, "end")
+            self._search_entry.icursor("end")
+        except tk.TclError:
+            pass
+
+    def open_search(self, _e=None):
+        if self.settings_open or self._home_mode is not None:
+            return "break"
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return "break"
+        if self._search_open:
+            self._focus_search_entry()
+            return "break"
+        if self._find_open:
+            self.close_find()
+        try:
+            top = self.text.index("@0,0")
+        except tk.TclError:
+            top = "1.0"
+        self._search_prev = (self.current, top)
+        self._search_open = True
+        self._ensure_search_bar()
+        self._position_search_bar()
+        self._set_search_info("")
+        self._focus_search_entry()
+        self._show_view_meta()
+        self.render(keep_scroll=False)
+        return "break"
+
+    def close_search(self, restore: bool = True):
+        """关掉搜索条；restore=True 时回到打开搜索前那一页和原来的滚动位置。"""
+        was_open = self._search_open
+        self._search_open = False
+        self._hide_search_visual()
+        prev, self._search_prev = self._search_prev, None
+        if not was_open:
+            return
+        if restore and prev is not None and not self.settings_open and self.data_dir is not None and self.data_dir.is_dir():
+            rel, top = prev
+            if self._node_by_rel(rel) is not None:
+                self.current = rel
+            self._show_view_meta()
+            self.render(keep_scroll=False)
+            try:  # 回到原来顶部那一行（用行号比 scroll 比例稳，重排后比例会偏）
+                self.text.yview(top)
+                self._repaint_soon()
+            except tk.TclError:
+                pass
+        else:
+            self._show_view_meta()
+
+    def _search_close_btn(self):
+        self.close_search(True)
+
+    def _search_esc(self, _e=None):
+        self.close_search(True)
+        return "break"
+
+    def _on_search_var_changed(self, *_args):
+        if not self._search_open or self.settings_open or self._home_mode is not None:
+            return
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return
+        self._search_needle = (self._search_var.get() if self._search_var is not None else "").strip()
+        self._show_view_meta()
+        self.render(keep_scroll=False)
+
+    def _search_enter(self, _e=None):
+        if self._search_var is not None:
+            self._search_needle = self._search_var.get().strip()
+        res = search_mod.search_all(self.data_dir, self._search_needle)
+        self._search_last = res
+        files = res.get("files") or []
+        if files:
+            self._search_go(files[0]["rel"])
+        return "break"
+
+    def _search_go(self, rel: str):
+        """点搜索结果：跳到那一页，并用文档内查找把关键词高亮定位。"""
+        needle = self._search_needle
+        self._search_open = False
+        self._search_prev = None
+        self._hide_search_visual()
+        if self._goto_rel(rel) and needle:
+            self._open_find_with(needle)
+
+    def _goto_rel(self, rel: str) -> bool:
+        """去任意节点（即使在折叠的文件夹里）：展开沿途文件夹、选中并显示。"""
+        if self.data_dir is None or not self.data_dir.is_dir():
+            return False
+        if self._node_by_rel(rel) is None:
+            return False
+        self._expand_to(rel)
+        self._save_expanded()
+        self._rebuild_nav()
+        self.current = rel
+        self._show_view_meta()
+        self.render(keep_scroll=False)
+        self._nav_reveal(rel)
+        return True
+
+    def _nav_reveal(self, rel: str):
+        """侧栏滚到指定行，尽量居中。"""
+        r = self.navs.get(rel)
+        try:
+            total = float(self._nav_total_h)
+            if r is None or total <= 0:
+                return
+            view_h = max(1, self.nav_canvas.winfo_height())
+            if total <= view_h:
+                return
+            mid = (r.y0 + r.y1) / 2.0
+            self.nav_canvas.yview_moveto(max(0.0, min(1.0, (mid - view_h / 2.0) / total)))
+            self._nav_clamp_scroll()
+        except tk.TclError:
+            pass
+
+    def _open_find_with(self, needle: str):
+        """用 Ctrl+F 的查找条把关键词高亮并滚到第一处命中（搜索跳转后定位用）。"""
+        if self.settings_open or self._home_mode is not None:
+            return
+        self._ensure_find_bar()
+        self._find_open = True
+        self._position_find_bar()
+        try:
+            self._find_var.set(needle)
+            self._find_needle = None
+            self._recompute_find()
+            self._find_idx = -1
+            self._paint_find(True)
+        except tk.TclError:
+            pass
+
+    def bind_search_go(self, rel: str) -> str:
+        name = f"sg{self.search_n}"
+        self.search_n += 1
+        self.text.tag_bind(name, "<Button-1>", lambda e, r=rel: self._search_go(r))
+        self.text.tag_bind(name, "<Enter>", lambda e: self.text.config(cursor="hand2"))
+        self.text.tag_bind(name, "<Leave>", lambda e: self.text.config(cursor="arrow"))
+        return name
+
+    def _render_search(self, w: Doc):
+        """全库搜索结果页（画在主文档区；搜索条里输关键词时实时刷新）。"""
+        needle = self._search_needle
+        if not needle:
+            self._search_last = None
+            self._set_search_info("")
+            w.ins("全库搜索", "h2")
+            w.nl()
+            w.ins("输入关键词，搜数据目录里所有 .md 的文件名和正文（不分大小写）。", "para")
+            w.nl()
+            w.ins("Enter 打开第一条；点结果打开那一页并高亮关键词；Esc 回到原来那页（不丢滚动位置）。", "para")
+            w.nl()
+            w.nl()
+            w.ins("范围：公告板、登记表、协议、信件、已读、日志，以及自己建的文件夹和文档。", "meta")
+            w.nl()
+            return
+        res = search_mod.search_all(self.data_dir, needle)
+        self._search_last = res
+        files = res["files"]
+        nfile, nhit = res["file_count"], res["hit_count"]
+        self._set_search_info(f"{nfile} 文件 / {nhit} 处" if nfile else "无结果")
+        try:  # 副标题带实时计数（_show_view_meta 在 render 之前调，那时计数还是上一次的）
+            self.title_lbl.config(text="搜索")
+            self.sub_lbl.config(text=f"全库搜索 · 文件名 + 正文 · {nfile} 个文件 / {nhit} 处")
+        except tk.TclError:
+            pass
+        w.ins("搜索", "h2")
+        w.ins(f"    「{needle}」· {nfile} 个文件 · {nhit} 处正文命中", "meta")
+        w.nl()
+        if not files:
+            w.nl()
+            w.ins("没找到。换个词试试（只搜 .md 的文件名和正文，不分大小写）。", "para")
+            w.nl()
+            return
+        w.nl()
+        for f in files:
+            lt = self.bind_search_go(f["rel"])
+            disp = f["rel"][:-3] if f["rel"].endswith(".md") else f["rel"]
+            w.ins(disp.replace("/", "\\"), "doclink", lt)
+            bits = []
+            if f["name"]:
+                bits.append("文件名命中")
+            if f["total"]:
+                bits.append(f"{f['total']} 处")
+                shown = sum(1 + h.get("more", 0) for h in f["hits"])
+                if f["total"] > shown:
+                    bits.append(f"列前 {len(f['hits'])} 行")
+            w.ins("    " + " · ".join(bits), "meta", lt)
+            w.nl()
+            for h in f["hits"]:
+                w.ins(h["before"], "search_snip")
+                w.ins(h["match"], "search_snip", "search_hit")
+                w.ins(h["after"], "search_snip")
+                w.ins(f"    行 {h['line']}", "meta")
+                w.nl()
+            w.nl()
+        if res["truncated"]:
+            w.ins(f"…还有 {res['truncated']} 个文件没列出，换个更具体的词。", "meta")
+            w.nl()
+
     # ---------------- 渲染 ----------------
 
     def bind_link(self, url: str) -> str:
@@ -3125,7 +3611,7 @@ class App:
             self._show_home("missing", self.data_dir)
             return
         self._hide_home()
-        if self.current == "@graph" and self.graph_enabled and self.error is None:
+        if self.current == "@graph" and self.graph_enabled and self.error is None and not self._search_open:
             self._show_graph_ui(True)
             self._hide_find_visual()
             self._draw_graph()
@@ -3145,10 +3631,13 @@ class App:
         self.link_n = 0
         self.letter_n = 0
         self.nav_n = 0
+        self.search_n = 0
         w = Doc(self, t)
 
         node = self._node_by_rel(self.current)
-        if self.error:
+        if self._search_open:
+            self._render_search(w)
+        elif self.error:
             self._render_error(w)
         elif self.data is None:
             self._render_nodata(w)

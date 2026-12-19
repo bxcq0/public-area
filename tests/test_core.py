@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from public_area import agents, config, data, graph, layout, markdown, scaffold, theme, tree  # noqa: E402
+from public_area import agents, config, data, graph, layout, markdown, scaffold, search, theme, tree  # noqa: E402
 
 
 class MarkdownTests(unittest.TestCase):
@@ -568,10 +568,11 @@ class ThemeConfigTests(unittest.TestCase):
             os.environ["APPDATA"] = td
             try:
                 cfg = config.load_config()
-                for k in ("data_dir", "theme", "accent", "graph_enabled", "tree_expanded", "agents", "agents_by_dir"):
+                for k in ("data_dir", "theme", "accent", "font_zoom", "graph_enabled", "tree_expanded", "agents", "agents_by_dir"):
                     self.assertIn(k, cfg)
                 self.assertEqual(cfg["tree_expanded"], {})
                 self.assertEqual(cfg["accent"], "")
+                self.assertEqual(cfg["font_zoom"], 1.0)
                 self.assertIs(cfg["graph_enabled"], False)
                 self.assertGreaterEqual(len(cfg["agents"]), 2)
                 self.assertIsInstance(cfg["agents_by_dir"], dict)
@@ -809,6 +810,122 @@ class GraphTests(unittest.TestCase):
         txt = graph.blocks_text([{"type": "p", "text": "段落"}, {"type": "ul", "items": ["甲", "乙"]}])
         self.assertIn("段落", txt)
         self.assertIn("• 甲", txt)
+
+
+
+class SearchTests(unittest.TestCase):
+    def _mk(self, td: str) -> Path:
+        root = Path(td)
+        (root / "公告板.md").write_text("# 公告板\n\n今天处理 SD 卡槽的坑。\n", encoding="utf-8")
+        (root / "备忘").mkdir()
+        (root / "备忘" / "2026-12.md").write_text("# 备忘\n\nsd 模块到货了\n- 第二处 sd\n", encoding="utf-8")
+        (root / "备忘" / "sd卡槽.md").write_text("# 另一个名字里带它的\n\n无关正文\n", encoding="utf-8")
+        (root / ".hidden").mkdir()
+        (root / ".hidden" / "x.md").write_text("SD 不该搜到\n", encoding="utf-8")
+        (root / "备忘" / ".点开头.md").write_text("SD 也不该搜到\n", encoding="utf-8")
+        (root / "笔记.txt").write_text("SD 非 md 不搜\n", encoding="utf-8")
+        return root
+
+    def test_name_and_content_hits_sorted(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self._mk(td)
+            res = search.search_all(r, "SD")
+            self.assertEqual(res["file_count"], 3)
+            self.assertEqual(res["name_count"], 1)
+            self.assertEqual(res["truncated"], 0)
+            rels = [f["rel"] for f in res["files"]]
+            # 文件名命中的排最前；其余按相对路径自然排序（根下文件在前、子目录在后）
+            self.assertEqual(rels, ["备忘/sd卡槽.md", "公告板.md", "备忘/2026-12.md"])
+            self.assertEqual(res["hit_count"], 3)
+            by = {f["rel"]: f for f in res["files"]}
+            self.assertTrue(by["备忘/sd卡槽.md"]["name"])
+            self.assertEqual(by["备忘/sd卡槽.md"]["total"], 0)
+            self.assertEqual(by["备忘/sd卡槽.md"]["hits"], [])
+            h = by["公告板.md"]["hits"][0]
+            self.assertEqual(h["line"], 3)
+            self.assertEqual(h["match"], "SD")
+            self.assertIn("卡槽", h["after"])
+            self.assertIn("今天处理", h["before"])
+            self.assertEqual(by["备忘/2026-12.md"]["total"], 2)
+            self.assertEqual([x["line"] for x in by["备忘/2026-12.md"]["hits"]], [3, 4])
+
+    def test_limits_and_truncation(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self._mk(td)
+            res = search.search_all(r, "sd", max_files=1, max_per_file=1)
+            self.assertEqual(res["file_count"], 3)
+            self.assertEqual(len(res["files"]), 1)
+            self.assertEqual(res["truncated"], 2)
+            self.assertEqual(res["hit_count"], 3)
+            self.assertEqual(res["files"][0]["rel"], "备忘/sd卡槽.md")
+            self.assertEqual(res["files"][0]["hits"], [])
+            res2 = search.search_all(r, "sd", max_files=10, max_per_file=1)
+            f = next(x for x in res2["files"] if x["rel"] == "备忘/2026-12.md")
+            self.assertEqual(f["total"], 2)
+            self.assertEqual(len(f["hits"]), 1)
+            g = next(x for x in res2["files"] if x["rel"] == "公告板.md")
+            self.assertEqual(g["total"], 1)
+            self.assertEqual(len(g["hits"]), 1)
+
+    def test_same_line_multiplicity_total_vs_one_snippet(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "a.md").write_text("前文 sd 和 SD 同一行\n", encoding="utf-8")
+            res = search.search_all(root, "sd")
+            self.assertEqual(res["hit_count"], 2)
+            f = res["files"][0]
+            self.assertEqual(f["total"], 2)
+            self.assertEqual(len(f["hits"]), 1)
+            self.assertEqual(f["hits"][0]["more"], 1)
+            self.assertEqual(f["hits"][0]["match"], "sd")
+
+    def test_empty_and_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = self._mk(td)
+            for q in ("", "   ", "不存在词xyz"):
+                res = search.search_all(r, q)
+                self.assertEqual(res["file_count"], 0)
+                self.assertEqual(res["files"], [])
+                self.assertEqual(res["hit_count"], 0)
+            res = search.search_all(Path(td) / "nope", "SD")
+            self.assertEqual(res["file_count"], 0)
+
+
+class ZoomConfigTests(unittest.TestCase):
+    def test_normalize_zoom_clamps_and_rejects_garbage(self):
+        self.assertEqual(config.normalize_zoom(1), 1.0)
+        self.assertEqual(config.normalize_zoom("1.2"), 1.2)
+        self.assertEqual(config.normalize_zoom(0.1), 0.8)
+        self.assertEqual(config.normalize_zoom(9), 1.5)
+        self.assertEqual(config.normalize_zoom("abc"), 1.0)
+        self.assertEqual(config.normalize_zoom(None), 1.0)
+        self.assertEqual(config.normalize_zoom(True), 1.0)
+        self.assertEqual(config.normalize_zoom(float("nan")), 1.0)
+
+    def test_font_zoom_persist_and_bad_value(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("APPDATA")
+            os.environ["APPDATA"] = td
+            try:
+                cfg = config.load_config()
+                cfg["font_zoom"] = 1.3000000000000003
+                config.save_config(cfg)
+                self.assertEqual(config.load_config()["font_zoom"], 1.3)
+                p = config.config_path()
+                import json
+
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                raw["font_zoom"] = "huge"
+                p.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertEqual(config.load_config()["font_zoom"], 1.0)
+                raw["font_zoom"] = 5
+                p.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertEqual(config.load_config()["font_zoom"], 1.5)
+            finally:
+                if old is None:
+                    os.environ.pop("APPDATA", None)
+                else:
+                    os.environ["APPDATA"] = old
 
 
 if __name__ == "__main__":

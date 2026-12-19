@@ -5,6 +5,7 @@
     data_dir      数据目录（绝对路径）
     theme         auto / light / dark
     accent        自定义主题色（#rrggbb；空 = 默认橙色）
+    font_zoom     字号缩放倍率（0.8–1.5，默认 1.0；Ctrl + / Ctrl - / Ctrl 0）
     graph_enabled 是否在左侧显示「关系图谱」入口（默认关）
     tree_expanded 左侧目录树里展开着的文件夹，按数据目录分开：
                   { "<目录路径>": ["信箱", "信箱/WorkBuddy", ...] }
@@ -27,6 +28,8 @@ from . import agents as _agents
 from . import theme as _theme
 
 APP_DIR_NAME = "PublicArea"
+ZOOM_MIN = 0.8
+ZOOM_MAX = 1.5
 # 首次选文件夹对话框的默认落点（只作起点，不存在时回退到用户主目录）
 DEFAULT_SUGGEST = Path.home() / "Documents"
 
@@ -36,11 +39,25 @@ def config_path() -> Path:
     return Path(base) / APP_DIR_NAME / "config.json"
 
 
+def normalize_zoom(value) -> float:
+    """字号缩放倍率：夹在 0.8–1.5，保留两位小数；非法值回到 1.0。"""
+    if isinstance(value, bool):
+        return 1.0
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if v != v or v in (float("inf"), float("-inf")):
+        return 1.0
+    return round(min(ZOOM_MAX, max(ZOOM_MIN, v)), 2)
+
+
 def _defaults() -> dict:
     return {
         "data_dir": "",
         "theme": "auto",
         "accent": "",
+        "font_zoom": 1.0,
         "graph_enabled": False,
         "tree_expanded": {},
         "agents": _agents.normalize_agents(None),
@@ -75,6 +92,8 @@ def load_config() -> dict:
                 cfg["theme"] = raw["theme"]
             if isinstance(raw.get("accent"), str):
                 cfg["accent"] = _theme.normalize_accent(raw["accent"])
+            if "font_zoom" in raw:
+                cfg["font_zoom"] = normalize_zoom(raw["font_zoom"])
             if isinstance(raw.get("graph_enabled"), bool):
                 cfg["graph_enabled"] = raw["graph_enabled"]
             if isinstance(raw.get("tree_expanded"), dict):
@@ -109,6 +128,7 @@ def save_config(cfg: dict) -> None:
             "data_dir": str(cfg.get("data_dir", "")),
             "theme": str(cfg.get("theme", "auto")),
             "accent": _theme.normalize_accent(cfg.get("accent")),
+            "font_zoom": normalize_zoom(cfg.get("font_zoom", 1.0)),
             "graph_enabled": bool(cfg.get("graph_enabled", False)),
             "tree_expanded": _clean_expanded(cfg.get("tree_expanded")),
             "agents": _agents.normalize_agents(cfg.get("agents")),
