@@ -831,6 +831,12 @@ class App:
             self.text.tag_raise("search_hit")
         except tk.TclError:
             pass
+        # 选中底色必须压在所有带底色的标签（code / codeblock / 徽标 / 结果高亮）上面：
+        # Tk 的 sel 是内建标签、优先级最低，不抬起来的话选中落在行内代码上就看不见选中色。
+        try:
+            self.text.tag_raise("sel")
+        except tk.TclError:
+            pass
 
     # ---------------- Agent 配色匹配 ----------------
 
